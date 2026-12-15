@@ -47,7 +47,7 @@ class ProvenanceVerifierTest {
         Files.createDirectories(dir);
         Path canonical = dir.resolve("recipe-setpoints.yaml");
         Files.write(canonical, defBytes);
-        // Sibling manifest with all 7 bifrost fields — muninn's 4-field record must drop the 3 extras.
+        // Sibling manifest with all 7 bifrost fields — muninn's 5-field record must drop the 2 extras.
         String manifest = "{\n" +
                 "  \"kind\": \"recipe-setpoints\",\n" +
                 "  \"ref\": \"Line1-Mixer\",\n" +

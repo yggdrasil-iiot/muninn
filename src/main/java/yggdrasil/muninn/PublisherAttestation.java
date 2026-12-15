@@ -11,7 +11,6 @@ import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.PublicKey;
-import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -32,13 +31,16 @@ import java.util.Set;
  *       publisher named in {@code publishedBy}, in {@code <registry>/identity/authorized-keys.jsonl};</li>
  *   <li>{@code _type} and {@code predicateType} are the in-toto and SLSA ones;</li>
  *   <li>the subject is exactly the two files' SHA-256: the canonical and {@code manifest.json};</li>
- *   <li>the statement names the requested ref and version, and the git commit {@code manifest.json} names.</li>
+ *   <li>the statement names the manifest's kind, the requested ref and version, and the git commit
+ *       {@code manifest.json} names;</li>
+ *   <li>{@code <registry>/identity/activation-policy.json} still grants the publisher {@code publish} on
+ *       target {@code recipe-publication} for that kind and ref.</li>
  * </ul>
  *
- * <p>Not checked: whether Bifrost's policy still grants the publisher {@code publish} (Bifrost policy,
- * which Muninn does not read), and key validity windows, which in Bifrost restrict signing, not
- * verification. A valid attestation says who published these bytes; it does not say the version is
- * the one activated for the line.
+ * <p>Not checked: key validity windows, which in Bifrost restrict signing, not verification. A valid
+ * attestation says who published these bytes; it does not say the version is the one activated for
+ * the line. Bifrost activates recipes (MasterSpec) only, so a UDT definition has no activation entry
+ * to check.
  */
 public final class PublisherAttestation {
 
@@ -48,6 +50,8 @@ public final class PublisherAttestation {
     static final String PREDICATE = "https://slsa.dev/provenance/v1";
     static final String CANONICAL = "recipe-setpoints.yaml";
     static final String MANIFEST = "manifest.json";
+    /** The policy target Bifrost grants {@code publish} on for recipe publications. */
+    static final String TARGET = "recipe-publication";
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
@@ -97,7 +101,7 @@ public final class PublisherAttestation {
         boolean signed = false;
         for (JsonNode s : env.path("signatures")) {
             byte[] sig = s.path("sig").isTextual() ? base64(s.path("sig").asText()) : null;
-            if (sig != null && verifiesUnderAny(keys, pae, sig)) {
+            if (Ed25519.verifying(keys, pae, sig) != null) {
                 signed = true;
                 break;
             }
@@ -120,13 +124,21 @@ public final class PublisherAttestation {
             throw refuse("signed subject does not match " + CANONICAL + " and " + MANIFEST + " on disk");
         }
         JsonNode deps = build.path("resolvedDependencies");
-        if (!ref.equals(params.path("ref").asText()) || !version.equals(params.path("version").asText())) {
-            throw refuse("statement names " + params.path("ref").asText() + "@" + params.path("version").asText()
-                    + ", expected " + ref + "@" + version);
+        if (!ref.equals(params.path("ref").asText()) || !version.equals(params.path("version").asText())
+                || !manifest.kindOrDefault().equals(params.path("kind").asText())) {
+            throw refuse("statement names " + params.path("kind").asText() + " " + params.path("ref").asText()
+                    + "@" + params.path("version").asText() + ", expected " + manifest.kindOrDefault() + " " + ref
+                    + "@" + version);
         }
         if (deps.size() != 1 || manifest.defRef() == null
                 || !manifest.defRef().equals(deps.get(0).path("digest").path("gitCommit").asText())) {
             throw refuse("statement git commit does not match manifest defRef");
+        }
+        // Bifrost policy, not part of the statement: removing the grant stops the next birth.
+        if (ActivationPolicy.load(registryDir).grant(publisher, "publish", TARGET, manifest.kindOrDefault(), ref)
+                == null) {
+            throw refuse("policy does not grant '" + publisher + "' publish on " + manifest.kindOrDefault() + " "
+                    + ref);
         }
         return publisher;
     }
@@ -164,22 +176,6 @@ public final class PublisherAttestation {
             throw new ProvenanceException("attestation refused: unreadable authorized-keys.jsonl", e);
         }
         return out;
-    }
-
-    private static boolean verifiesUnderAny(List<PublicKey> keys, byte[] msg, byte[] sig) {
-        for (PublicKey k : keys) {
-            try {
-                Signature v = Signature.getInstance("Ed25519");
-                v.initVerify(k);
-                v.update(msg);
-                if (v.verify(sig)) {
-                    return true;
-                }
-            } catch (GeneralSecurityException e) {
-                // a malformed signature verifies under no key
-            }
-        }
-        return false;
     }
 
     /** DSSE allows standard or URL-safe Base64. Null when neither decodes. */

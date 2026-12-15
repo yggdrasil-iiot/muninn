@@ -91,7 +91,16 @@ class PublisherAttestationTest {
         return JSON.writeValueAsBytes(e);
     }
 
-    /** A signed publication by "publisher", with its key registered. Returns the version directory. */
+    /** A policy granting {@code principal} publish on this recipe (Bifrost's activation-policy.json shape). */
+    private static void grantPublish(Path registry, String principal) throws Exception {
+        Path id = registry.resolve("identity");
+        Files.createDirectories(id);
+        Files.writeString(id.resolve("activation-policy.json"), "{\"version\":\"1\",\"default\":\"deny\","
+                + "\"rules\":[{\"id\":\"pub\",\"principal\":\"" + principal + "\",\"action\":\"publish\","
+                + "\"target\":\"recipe-publication\",\"kind\":\"recipe-setpoints\",\"ref\":\"" + REF + "\"}]}");
+    }
+
+    /** A signed publication by "publisher", with its key registered and publish granted. Returns the version directory. */
     private static Path signedPublication(Path registry, KeyPair kp) throws Exception {
         Path d = dir(registry);
         byte[] m = manifest(Sha256.hex(CANONICAL));
@@ -100,6 +109,7 @@ class PublisherAttestationTest {
         Files.write(d.resolve("manifest.dsse.json"),
                 envelope(statement(CANONICAL, m, "publisher", REF, COMMIT), PublisherAttestation.IN_TOTO, kp, "publisher"));
         register(registry, "publisher", kp);
+        grantPublish(registry, "publisher");
         return d;
     }
 
@@ -170,7 +180,7 @@ class PublisherAttestationTest {
                 PublisherAttestation.IN_TOTO, kp, "publisher"));
         ProvenanceException e = assertThrows(ProvenanceException.class,
                 () -> ProvenanceVerifier.verify(registry, REF, VERSION, true));
-        assertTrue(e.getMessage().contains("expected " + REF + "@" + VERSION), e.getMessage());
+        assertTrue(e.getMessage().contains("expected recipe-setpoints " + REF + "@" + VERSION), e.getMessage());
     }
 
     @Test
@@ -209,5 +219,46 @@ class PublisherAttestationTest {
         ProvenanceException e = assertThrows(ProvenanceException.class,
                 () -> ProvenanceVerifier.verify(registry, REF, VERSION, true));
         assertTrue(e.getMessage().contains("no signature verifies"), e.getMessage());
+    }
+
+    @Test
+    void aPublisherWhosePublishGrantWasRemovedIsRefused(@TempDir Path registry) throws Exception {
+        signedPublication(registry, keyPair());
+        grantPublish(registry, "someone-else");
+        ProvenanceException e = assertThrows(ProvenanceException.class,
+                () -> ProvenanceVerifier.verify(registry, REF, VERSION, false));
+        assertTrue(e.getMessage().contains("does not grant 'publisher' publish"), e.getMessage());
+    }
+
+    @Test
+    void noPolicyFileGrantsNothing(@TempDir Path registry) throws Exception {
+        signedPublication(registry, keyPair());
+        Files.delete(registry.resolve("identity").resolve("activation-policy.json"));
+        ProvenanceException e = assertThrows(ProvenanceException.class,
+                () -> ProvenanceVerifier.verify(registry, REF, VERSION, false));
+        assertTrue(e.getMessage().contains("does not grant"), e.getMessage());
+    }
+
+    @Test
+    void aPolicyWhoseDefaultIsNotDenyIsRefused(@TempDir Path registry) throws Exception {
+        signedPublication(registry, keyPair());
+        Files.writeString(registry.resolve("identity").resolve("activation-policy.json"),
+                "{\"default\":\"allow\",\"rules\":[]}");
+        ProvenanceException e = assertThrows(ProvenanceException.class,
+                () -> ProvenanceVerifier.verify(registry, REF, VERSION, false));
+        assertTrue(e.getMessage().contains("default must be"), e.getMessage());
+    }
+
+    @Test
+    void aStatementForAnotherKindIsRefused(@TempDir Path registry) throws Exception {
+        KeyPair kp = keyPair();
+        Path d = signedPublication(registry, kp);
+        byte[] m = Files.readAllBytes(d.resolve("manifest.json"));
+        ObjectNode st = statement(CANONICAL, m, "publisher", REF, COMMIT);
+        ((ObjectNode) st.path("predicate").path("buildDefinition").path("externalParameters")).put("kind", "udt");
+        Files.write(d.resolve("manifest.dsse.json"), envelope(st, PublisherAttestation.IN_TOTO, kp, "publisher"));
+        ProvenanceException e = assertThrows(ProvenanceException.class,
+                () -> ProvenanceVerifier.verify(registry, REF, VERSION, true));
+        assertTrue(e.getMessage().contains("statement names udt"), e.getMessage());
     }
 }
