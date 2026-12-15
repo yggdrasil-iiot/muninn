@@ -24,6 +24,7 @@ import org.eclipse.tahu.message.model.MetricDataType;
  *           &lt;mqttUrl&gt; &lt;group&gt; &lt;edge&gt; [--inject-bogus &lt;member&gt;]
  *           [--hierarchy &lt;mappingsDir&gt; &lt;stream&gt; &lt;equipmentInstanceId&gt;]
  *           [--session &lt;periodMs&gt; [--max-cycles N] [--primary-host &lt;hostId&gt;]]
+ *           [--require-attestation]
  *   observe &lt;mqttUrl&gt; &lt;group&gt; &lt;birthOutFile&gt; &lt;ndataOutFile&gt;
  *           [--expect-ndata N] [--timeout-ms M]
  *   host    &lt;mqttUrl&gt; state &lt;hostId&gt; &lt;online&gt; &lt;timestamp&gt;
@@ -77,6 +78,7 @@ public final class MuninnMain {
         long sessionPeriod = 0;
         int maxCycles = 0;
         String primaryHost = null;
+        boolean requireAttestation = false;
         for (int i = 10; i < args.length; i++) {
             if ("--inject-bogus".equals(args[i]) && i + 1 < args.length) {
                 injectBogus = args[++i];
@@ -89,6 +91,8 @@ public final class MuninnMain {
                 maxCycles = Integer.parseInt(args[++i]);
             } else if ("--primary-host".equals(args[i]) && i + 1 < args.length) {
                 primaryHost = args[++i];
+            } else if ("--require-attestation".equals(args[i])) {
+                requireAttestation = true;
             } else {
                 System.err.println("unknown argument: " + args[i]);
                 usage();
@@ -99,11 +103,14 @@ public final class MuninnMain {
         // 1. Provenance gate — refuse BEFORE any MQTT/OPC connect (CF-P2).
         VerifiedDefinition v = null;
         try {
-            v = ProvenanceVerifier.verify(Path.of(registryDir), ref, version);
+            v = ProvenanceVerifier.verify(Path.of(registryDir), ref, version, requireAttestation);
         } catch (ProvenanceException e) {
             System.err.println("[MUNINN] refuse: " + e.getMessage());
             System.exit(1);
         }
+        System.out.println(v.publisher() == null
+                ? "[MUNINN] " + ref + "@" + version + " is unsigned: content hash checked, publisher not verified"
+                : "[MUNINN] " + ref + "@" + version + " attested by " + v.publisher());
 
         // 1b. Optional ISA-95 location — resolved and verified before any connect, like provenance.
         String device = null;
@@ -123,7 +130,7 @@ public final class MuninnMain {
         }
         if (sessionPeriod > 0) {
             System.exit(session(registryDir, ref, version, hierarchy, opcEndpoint, nsUri, instanceNodeIdent,
-                    mqttUrl, group, edge, injectBogus, sessionPeriod, maxCycles, primaryHost));
+                    mqttUrl, group, edge, injectBogus, sessionPeriod, maxCycles, primaryHost, requireAttestation));
         }
 
         // 2. Re-parse the governed contract from the verified bytes.
@@ -189,9 +196,10 @@ public final class MuninnMain {
      */
     private static int session(String registryDir, String ref, String version, String[] hierarchy,
             String opcEndpoint, String nsUri, String instanceNodeIdent, String mqttUrl, String group,
-            String edge, String injectBogus, long periodMs, int maxCycles, String primaryHost) throws Exception {
+            String edge, String injectBogus, long periodMs, int maxCycles, String primaryHost,
+            boolean requireAttestation) throws Exception {
         EdgeSession.Verifier verifier = () -> {
-            VerifiedDefinition v = ProvenanceVerifier.verify(Path.of(registryDir), ref, version);
+            VerifiedDefinition v = ProvenanceVerifier.verify(Path.of(registryDir), ref, version, requireAttestation);
             String device = hierarchy == null ? null
                     : HierarchyLocator.locate(Path.of(hierarchy[0]), hierarchy[1], hierarchy[2]);
             try {
@@ -319,7 +327,7 @@ public final class MuninnMain {
         System.err.println("  feed <registryDir> <ref> <version> <opcEndpoint> <nsUri> "
                 + "<instanceNodeIdent> <mqttUrl> <group> <edge> [--inject-bogus <member>] "
                 + "[--hierarchy <mappingsDir> <stream> <equipmentInstanceId>] "
-                + "[--session <periodMs> [--max-cycles N] [--primary-host <hostId>]]");
+                + "[--session <periodMs> [--max-cycles N] [--primary-host <hostId>]] [--require-attestation]");
         System.err.println("  observe <mqttUrl> <group> <birthOutFile> <ndataOutFile> "
                 + "[--expect-ndata N] [--timeout-ms M] [--ndata-values <file>]");
         System.err.println("  host <mqttUrl> state <hostId> <online> <timestamp>");
