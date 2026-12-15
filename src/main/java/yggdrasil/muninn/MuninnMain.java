@@ -45,6 +45,17 @@ public final class MuninnMain {
     private MuninnMain() {
     }
 
+    /**
+     * Which inputs must carry a valid attestation. Each allow flag narrows only its own input, so allowing an
+     * unsigned recipe never lets an unsigned hierarchy through, and the other way round.
+     */
+    record Trust(boolean recipe, boolean hierarchy) {
+        static Trust of(boolean requireAll, boolean allowUnsignedRecipe, boolean allowUnsignedHierarchy) {
+            boolean required = REQUIRE_BY_DEFAULT || requireAll;
+            return new Trust(required && !allowUnsignedRecipe, required && !allowUnsignedHierarchy);
+        }
+    }
+
     public static void main(String[] args) {
         try {
             if (args.length == 0) {
@@ -120,8 +131,9 @@ public final class MuninnMain {
 
         // An allow flag narrows --require-attestation: '--require-attestation --allow-unsigned-recipe' requires a
         // signed hierarchy only.
-        boolean requireRecipe = !allowUnsignedRecipe && (REQUIRE_BY_DEFAULT || requireAll);
-        boolean requireHierarchy = !allowUnsignedHierarchy && (REQUIRE_BY_DEFAULT || requireAll);
+        Trust trust = Trust.of(requireAll, allowUnsignedRecipe, allowUnsignedHierarchy);
+        boolean requireRecipe = trust.recipe();
+        boolean requireHierarchy = trust.hierarchy();
 
         // 1. Provenance gate — refuse BEFORE any MQTT/OPC connect (CF-P2).
         VerifiedDefinition v = null;
