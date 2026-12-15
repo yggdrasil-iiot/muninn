@@ -179,7 +179,7 @@ public final class PublisherAttestation {
     }
 
     /** DSSE allows standard or URL-safe Base64. Null when neither decodes. */
-    private static byte[] base64(String s) {
+    static byte[] base64(String s) {
         try {
             return Base64.getDecoder().decode(s);
         } catch (IllegalArgumentException e) {

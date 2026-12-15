@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -24,6 +25,13 @@ import java.util.Set;
  * digest; {@code release.json} lists every payload file with its digest; the payload's
  * {@code proposal.json} names the one {@code equipment-hierarchy} file. Any break refuses.
  *
+ * <p>Then the two attestations Bifrost writes for the release, each checked when present
+ * ({@link MappingAttestation}): the approval, {@code attestations/<approvalId>.dsse.json}, and the head,
+ * {@code head-attestations/<stream>.dsse.json}. One that is present and fails refuses; with
+ * {@code requireAttestation} a missing one refuses too. Keys and policy are read from the registry root,
+ * the parent of {@code mappingsDir}. With a floor file ({@link HeadFloor}) a head version lower than one
+ * trusted before refuses.
+ *
  * <p>The path is the {@code equipmentInstanceId}s from the root down to the instance, joined by
  * {@code ':'} — the Sparkplug {@code device_id} form UMH's Sparkplug B input reads as a location
  * path (Modified Parris Method: {@code a:b:c} becomes {@code a.b.c}). An ID that contains
@@ -41,11 +49,25 @@ public final class HierarchyLocator {
     private HierarchyLocator() {
     }
 
-    /** Location path of {@code equipmentInstanceId} in the hierarchy published on {@code stream}. */
+    /**
+     * A resolved location. {@code approvalId} is null when the approval is unsigned, {@code head} when the
+     * head is unsigned.
+     */
+    public record Location(String device, String approvalId, MappingAttestation.Head head) {
+    }
+
+    /** Location path of {@code equipmentInstanceId}; attestations checked when present, no floor. */
     public static String locate(Path mappingsDir, String stream, String equipmentInstanceId)
             throws ProvenanceException {
+        return locate(mappingsDir, stream, equipmentInstanceId, false, null, Instant.now()).device();
+    }
+
+    /** Location of {@code equipmentInstanceId} in the hierarchy published on {@code stream}. */
+    public static Location locate(Path mappingsDir, String stream, String equipmentInstanceId,
+            boolean requireAttestation, Path floorFile, Instant now) throws ProvenanceException {
         segment(stream);
-        JsonNode head = json(read(mappingsDir.resolve("heads").resolve(stream + ".json")), "head " + stream);
+        byte[] headBytes = read(mappingsDir.resolve("heads").resolve(stream + ".json"));
+        JsonNode head = json(headBytes, "head " + stream);
         String id = segment(text(head, "id"));
         String version = segment(text(head, "version"));
         Path releaseDir = mappingsDir.resolve("releases").resolve(id).resolve(version);
@@ -53,6 +75,9 @@ public final class HierarchyLocator {
         byte[] releaseBytes = read(releaseDir.resolve("release.json"));
         verify(releaseBytes, text(head, "sha256"), "release.json of " + id + "@" + version);
         JsonNode release = json(releaseBytes, "release.json");
+        if (!stream.equals(release.path("streamId").asText())) {
+            throw new ProvenanceException("release " + id + "@" + version + " is not on stream " + stream);
+        }
 
         Map<String, String> files = new HashMap<>();
         for (JsonNode f : release.path("files")) {
@@ -75,7 +100,31 @@ public final class HierarchyLocator {
                 || !SCHEMA_VERSION.equals(hierarchy.path("schemaVersion").asText())) {
             throw new ProvenanceException("not an equipment-hierarchy " + SCHEMA_VERSION + " document");
         }
-        return path(hierarchy, equipmentInstanceId);
+        String device = path(hierarchy, equipmentInstanceId);
+
+        Path registryDir = mappingsDir.toAbsolutePath().normalize().getParent();
+        if (registryDir == null) {
+            throw new ProvenanceException("mappings directory " + mappingsDir + " has no registry root");
+        }
+        String approvalId = segment(text(release.path("approval").path("payload"), "approvalId"));
+        Path approvalFile = mappingsDir.resolve("attestations").resolve(approvalId + ".dsse.json");
+        String approved = null;
+        if (Files.isRegularFile(approvalFile)) {
+            approved = MappingAttestation.approval(registryDir, release, read(approvalFile));
+        } else if (requireAttestation) {
+            throw new ProvenanceException("release " + id + "@" + version + " has no approval attestation");
+        }
+        Path headFile = mappingsDir.resolve("head-attestations").resolve(stream + ".dsse.json");
+        MappingAttestation.Head attested = null;
+        if (Files.isRegularFile(headFile)) {
+            attested = MappingAttestation.head(registryDir, stream, headBytes, head, release, read(headFile), now);
+        } else if (requireAttestation) {
+            throw new ProvenanceException("head of " + stream + " is unsigned (no head attestation)");
+        }
+        if (floorFile != null) {
+            HeadFloor.check(floorFile, stream, attested, headBytes);
+        }
+        return new Location(device, approved, attested);
     }
 
     /** Root-to-node IDs joined by {@code ':'}; refuses unknown nodes, broken parents, cycles, bad IDs. */
