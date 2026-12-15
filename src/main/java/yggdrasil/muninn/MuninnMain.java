@@ -2,6 +2,7 @@ package yggdrasil.muninn;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
@@ -24,7 +25,7 @@ import org.eclipse.tahu.message.model.MetricDataType;
  *           &lt;mqttUrl&gt; &lt;group&gt; &lt;edge&gt; [--inject-bogus &lt;member&gt;]
  *           [--hierarchy &lt;mappingsDir&gt; &lt;stream&gt; &lt;equipmentInstanceId&gt;]
  *           [--session &lt;periodMs&gt; [--max-cycles N] [--primary-host &lt;hostId&gt;]]
- *           [--require-attestation]
+ *           [--hierarchy-floor &lt;file&gt;] [--require-attestation]
  *   observe &lt;mqttUrl&gt; &lt;group&gt; &lt;birthOutFile&gt; &lt;ndataOutFile&gt;
  *           [--expect-ndata N] [--timeout-ms M]
  *   host    &lt;mqttUrl&gt; state &lt;hostId&gt; &lt;online&gt; &lt;timestamp&gt;
@@ -75,6 +76,7 @@ public final class MuninnMain {
 
         String injectBogus = null;
         String[] hierarchy = null;
+        Path floor = null;
         long sessionPeriod = 0;
         int maxCycles = 0;
         String primaryHost = null;
@@ -85,6 +87,8 @@ public final class MuninnMain {
             } else if ("--hierarchy".equals(args[i]) && i + 3 < args.length) {
                 hierarchy = new String[] {args[i + 1], args[i + 2], args[i + 3]};
                 i += 3;
+            } else if ("--hierarchy-floor".equals(args[i]) && i + 1 < args.length) {
+                floor = Path.of(args[++i]);
             } else if ("--session".equals(args[i]) && i + 1 < args.length) {
                 sessionPeriod = Long.parseLong(args[++i]);
             } else if ("--max-cycles".equals(args[i]) && i + 1 < args.length) {
@@ -113,10 +117,18 @@ public final class MuninnMain {
                 : "[MUNINN] " + ref + "@" + version + " attested by " + v.publisher());
 
         // 1b. Optional ISA-95 location — resolved and verified before any connect, like provenance.
+        if (floor != null && hierarchy == null) {
+            System.err.println("--hierarchy-floor needs --hierarchy");
+            usage();
+            System.exit(2);
+        }
         String device = null;
         if (hierarchy != null) {
             try {
-                device = HierarchyLocator.locate(Path.of(hierarchy[0]), hierarchy[1], hierarchy[2]);
+                HierarchyLocator.Location loc = HierarchyLocator.locate(Path.of(hierarchy[0]), hierarchy[1],
+                        hierarchy[2], requireAttestation, floor, Instant.now());
+                device = loc.device();
+                System.out.println(describe(hierarchy[1], loc));
             } catch (ProvenanceException e) {
                 System.err.println("[MUNINN] refuse: " + e.getMessage());
                 System.exit(1);
@@ -129,7 +141,7 @@ public final class MuninnMain {
             System.exit(2);
         }
         if (sessionPeriod > 0) {
-            System.exit(session(registryDir, ref, version, hierarchy, opcEndpoint, nsUri, instanceNodeIdent,
+            System.exit(session(registryDir, ref, version, hierarchy, floor, opcEndpoint, nsUri, instanceNodeIdent,
                     mqttUrl, group, edge, injectBogus, sessionPeriod, maxCycles, primaryHost, requireAttestation));
         }
 
@@ -194,14 +206,15 @@ public final class MuninnMain {
      * {@code feed --session}: the inputs already verified once (refusal before any connect); the
      * session verifies them again at every (re)birth. Ctrl-C or a stop signal ends it with NDEATH.
      */
-    private static int session(String registryDir, String ref, String version, String[] hierarchy,
+    private static int session(String registryDir, String ref, String version, String[] hierarchy, Path floor,
             String opcEndpoint, String nsUri, String instanceNodeIdent, String mqttUrl, String group,
             String edge, String injectBogus, long periodMs, int maxCycles, String primaryHost,
             boolean requireAttestation) throws Exception {
         EdgeSession.Verifier verifier = () -> {
             VerifiedDefinition v = ProvenanceVerifier.verify(Path.of(registryDir), ref, version, requireAttestation);
             String device = hierarchy == null ? null
-                    : HierarchyLocator.locate(Path.of(hierarchy[0]), hierarchy[1], hierarchy[2]);
+                    : HierarchyLocator.locate(Path.of(hierarchy[0]), hierarchy[1], hierarchy[2], requireAttestation,
+                            floor, Instant.now()).device();
             try {
                 return new EdgeSession.Birth(v.bytes(), DefinitionJson.fromBytes(v.bytes()), device);
             } catch (Exception e) {
@@ -322,11 +335,22 @@ public final class MuninnMain {
         System.out.println("[HOST] published " + topic);
     }
 
+    /** One line on what backs the hierarchy: signed approval and head, or the hash chain only. */
+    static String describe(String stream, HierarchyLocator.Location loc) {
+        String approval = loc.approvalId() == null ? "approval unsigned"
+                : "approval " + loc.approvalId() + " attested";
+        String head = loc.head() == null ? "head unsigned: release hash chain checked, signers not verified"
+                : "head version " + loc.head().version() + " attested by " + loc.head().publishedBy() + " and "
+                        + loc.head().approvedBy() + ", expires " + loc.head().expires();
+        return "[MUNINN] hierarchy " + stream + ": " + approval + "; " + head;
+    }
+
     private static void usage() {
         System.err.println("Usage:");
         System.err.println("  feed <registryDir> <ref> <version> <opcEndpoint> <nsUri> "
                 + "<instanceNodeIdent> <mqttUrl> <group> <edge> [--inject-bogus <member>] "
                 + "[--hierarchy <mappingsDir> <stream> <equipmentInstanceId>] "
+                + "[--hierarchy-floor <file>] "
                 + "[--session <periodMs> [--max-cycles N] [--primary-host <hostId>]] [--require-attestation]");
         System.err.println("  observe <mqttUrl> <group> <birthOutFile> <ndataOutFile> "
                 + "[--expect-ndata N] [--timeout-ms M] [--ndata-values <file>]");
