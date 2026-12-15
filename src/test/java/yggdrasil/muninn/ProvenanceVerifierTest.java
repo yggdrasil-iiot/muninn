@@ -67,7 +67,7 @@ class ProvenanceVerifierTest {
         String sha = sha256Hex(defBytes);
         publishPair(registryDir, defBytes, sha);
 
-        VerifiedDefinition v = ProvenanceVerifier.verify(registryDir, "Line1-Mixer", "1.0.0");
+        VerifiedDefinition v = ProvenanceVerifier.verify(registryDir, "Line1-Mixer", "1.0.0", false);
 
         assertNotNull(v);
         // Returned bytes are exactly the bytes that were hashed (no re-read / TOCTOU).
@@ -89,7 +89,7 @@ class ProvenanceVerifierTest {
         Files.write(canonical, new byte[]{'X'}, StandardOpenOption.APPEND);
 
         assertThrows(ProvenanceException.class,
-                () -> ProvenanceVerifier.verify(registryDir, "Line1-Mixer", "1.0.0"));
+                () -> ProvenanceVerifier.verify(registryDir, "Line1-Mixer", "1.0.0", false));
     }
 
     @Test
@@ -101,7 +101,7 @@ class ProvenanceVerifierTest {
         // No manifest.json.
 
         assertThrows(ProvenanceException.class,
-                () -> ProvenanceVerifier.verify(registryDir, "Line1-Mixer", "1.0.0"));
+                () -> ProvenanceVerifier.verify(registryDir, "Line1-Mixer", "1.0.0", false));
     }
 
     @Test
@@ -116,6 +116,6 @@ class ProvenanceVerifierTest {
         Files.write(dir.resolve("manifest.json"), manifest.getBytes(StandardCharsets.UTF_8));
 
         assertThrows(ProvenanceException.class,
-                () -> ProvenanceVerifier.verify(registryDir, "Line1-Mixer", "1.0.0"));
+                () -> ProvenanceVerifier.verify(registryDir, "Line1-Mixer", "1.0.0", false));
     }
 }

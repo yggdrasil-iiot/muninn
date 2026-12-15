@@ -56,12 +56,6 @@ public final class HierarchyLocator {
     public record Location(String device, String approvalId, MappingAttestation.Head head) {
     }
 
-    /** Location path of {@code equipmentInstanceId}; attestations checked when present, no floor. */
-    public static String locate(Path mappingsDir, String stream, String equipmentInstanceId)
-            throws ProvenanceException {
-        return locate(mappingsDir, stream, equipmentInstanceId, false, null, Instant.now()).device();
-    }
-
     /** Location of {@code equipmentInstanceId} in the hierarchy published on {@code stream}. */
     public static Location locate(Path mappingsDir, String stream, String equipmentInstanceId,
             boolean requireAttestation, Path floorFile, Instant now) throws ProvenanceException {

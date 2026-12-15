@@ -26,6 +26,7 @@ import org.eclipse.tahu.message.model.MetricDataType;
  *           [--hierarchy &lt;mappingsDir&gt; &lt;stream&gt; &lt;equipmentInstanceId&gt;]
  *           [--session &lt;periodMs&gt; [--max-cycles N] [--primary-host &lt;hostId&gt;]]
  *           [--hierarchy-floor &lt;file&gt;] [--require-attestation]
+ *           [--allow-unsigned-recipe] [--allow-unsigned-hierarchy]
  *   observe &lt;mqttUrl&gt; &lt;group&gt; &lt;birthOutFile&gt; &lt;ndataOutFile&gt;
  *           [--expect-ndata N] [--timeout-ms M]
  *   host    &lt;mqttUrl&gt; state &lt;hostId&gt; &lt;online&gt; &lt;timestamp&gt;
@@ -33,6 +34,13 @@ import org.eclipse.tahu.message.model.MetricDataType;
  * </pre>
  */
 public final class MuninnMain {
+
+    /**
+     * Whether an unsigned recipe or hierarchy is refused when no flag says otherwise. Callers that feed
+     * unsigned input name {@code --allow-unsigned-recipe} / {@code --allow-unsigned-hierarchy}, so their
+     * runs do not depend on this default.
+     */
+    static final boolean REQUIRE_BY_DEFAULT = false;
 
     private MuninnMain() {
     }
@@ -80,7 +88,9 @@ public final class MuninnMain {
         long sessionPeriod = 0;
         int maxCycles = 0;
         String primaryHost = null;
-        boolean requireAttestation = false;
+        boolean requireAll = false;
+        boolean allowUnsignedRecipe = false;
+        boolean allowUnsignedHierarchy = false;
         for (int i = 10; i < args.length; i++) {
             if ("--inject-bogus".equals(args[i]) && i + 1 < args.length) {
                 injectBogus = args[++i];
@@ -96,7 +106,11 @@ public final class MuninnMain {
             } else if ("--primary-host".equals(args[i]) && i + 1 < args.length) {
                 primaryHost = args[++i];
             } else if ("--require-attestation".equals(args[i])) {
-                requireAttestation = true;
+                requireAll = true;
+            } else if ("--allow-unsigned-recipe".equals(args[i])) {
+                allowUnsignedRecipe = true;
+            } else if ("--allow-unsigned-hierarchy".equals(args[i])) {
+                allowUnsignedHierarchy = true;
             } else {
                 System.err.println("unknown argument: " + args[i]);
                 usage();
@@ -104,10 +118,15 @@ public final class MuninnMain {
             }
         }
 
+        // An allow flag narrows --require-attestation: '--require-attestation --allow-unsigned-recipe' requires a
+        // signed hierarchy only.
+        boolean requireRecipe = !allowUnsignedRecipe && (REQUIRE_BY_DEFAULT || requireAll);
+        boolean requireHierarchy = !allowUnsignedHierarchy && (REQUIRE_BY_DEFAULT || requireAll);
+
         // 1. Provenance gate — refuse BEFORE any MQTT/OPC connect (CF-P2).
         VerifiedDefinition v = null;
         try {
-            v = ProvenanceVerifier.verify(Path.of(registryDir), ref, version, requireAttestation);
+            v = ProvenanceVerifier.verify(Path.of(registryDir), ref, version, requireRecipe);
         } catch (ProvenanceException e) {
             System.err.println("[MUNINN] refuse: " + e.getMessage());
             System.exit(1);
@@ -126,7 +145,7 @@ public final class MuninnMain {
         if (hierarchy != null) {
             try {
                 HierarchyLocator.Location loc = HierarchyLocator.locate(Path.of(hierarchy[0]), hierarchy[1],
-                        hierarchy[2], requireAttestation, floor, Instant.now());
+                        hierarchy[2], requireHierarchy, floor, Instant.now());
                 device = loc.device();
                 System.out.println(describe(hierarchy[1], loc));
             } catch (ProvenanceException e) {
@@ -142,7 +161,8 @@ public final class MuninnMain {
         }
         if (sessionPeriod > 0) {
             System.exit(session(registryDir, ref, version, hierarchy, floor, opcEndpoint, nsUri, instanceNodeIdent,
-                    mqttUrl, group, edge, injectBogus, sessionPeriod, maxCycles, primaryHost, requireAttestation));
+                    mqttUrl, group, edge, injectBogus, sessionPeriod, maxCycles, primaryHost, requireRecipe,
+                    requireHierarchy));
         }
 
         // 2. Re-parse the governed contract from the verified bytes.
@@ -209,11 +229,11 @@ public final class MuninnMain {
     private static int session(String registryDir, String ref, String version, String[] hierarchy, Path floor,
             String opcEndpoint, String nsUri, String instanceNodeIdent, String mqttUrl, String group,
             String edge, String injectBogus, long periodMs, int maxCycles, String primaryHost,
-            boolean requireAttestation) throws Exception {
+            boolean requireRecipe, boolean requireHierarchy) throws Exception {
         EdgeSession.Verifier verifier = () -> {
-            VerifiedDefinition v = ProvenanceVerifier.verify(Path.of(registryDir), ref, version, requireAttestation);
+            VerifiedDefinition v = ProvenanceVerifier.verify(Path.of(registryDir), ref, version, requireRecipe);
             String device = hierarchy == null ? null
-                    : HierarchyLocator.locate(Path.of(hierarchy[0]), hierarchy[1], hierarchy[2], requireAttestation,
+                    : HierarchyLocator.locate(Path.of(hierarchy[0]), hierarchy[1], hierarchy[2], requireHierarchy,
                             floor, Instant.now()).device();
             try {
                 return new EdgeSession.Birth(v.bytes(), DefinitionJson.fromBytes(v.bytes()), device);
@@ -351,7 +371,8 @@ public final class MuninnMain {
                 + "<instanceNodeIdent> <mqttUrl> <group> <edge> [--inject-bogus <member>] "
                 + "[--hierarchy <mappingsDir> <stream> <equipmentInstanceId>] "
                 + "[--hierarchy-floor <file>] "
-                + "[--session <periodMs> [--max-cycles N] [--primary-host <hostId>]] [--require-attestation]");
+                + "[--session <periodMs> [--max-cycles N] [--primary-host <hostId>]] [--require-attestation] "
+                + "[--allow-unsigned-recipe] [--allow-unsigned-hierarchy]");
         System.err.println("  observe <mqttUrl> <group> <birthOutFile> <ndataOutFile> "
                 + "[--expect-ndata N] [--timeout-ms M] [--ndata-values <file>]");
         System.err.println("  host <mqttUrl> state <hostId> <online> <timestamp>");
