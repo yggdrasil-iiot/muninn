@@ -36,11 +36,11 @@ import org.eclipse.tahu.message.model.MetricDataType;
 public final class MuninnMain {
 
     /**
-     * Whether an unsigned recipe or hierarchy is refused when no flag says otherwise. Callers that feed
-     * unsigned input name {@code --allow-unsigned-recipe} / {@code --allow-unsigned-hierarchy}, so their
-     * runs do not depend on this default.
+     * Whether an unsigned recipe or hierarchy is refused when no flag says otherwise: it is. Callers that feed
+     * unsigned input name {@code --allow-unsigned-recipe} / {@code --allow-unsigned-hierarchy}.
+     * {@code --require-attestation} is kept, and changes nothing on its own, so existing callers still run.
      */
-    static final boolean REQUIRE_BY_DEFAULT = false;
+    static final boolean REQUIRE_BY_DEFAULT = true;
 
     private MuninnMain() {
     }

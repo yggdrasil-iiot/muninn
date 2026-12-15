@@ -10,7 +10,7 @@ Mimir (model) ──▶ Bifrost (govern) ──▶ Muninn (feed the UNS)
 
 Mimir (Mímir)가 기준 UDT 정의를 도출하고 Bifrost 게이트가 이를 통과시켜 출처 정보(provenance)와 함께 발행하면, **Muninn**은 다음 순서로 동작한다.
 
-1. 거버넌스를 거친 정의의 **출처를 검증한다** — 레지스트리 원시 바이트의 SHA-256을 다시 계산해 같은 디렉터리의 `manifest.json`과 비교하며, 일치하지 않으면 **birth를 거부한다**. 발행물에 Bifrost의 발행자 증명 `manifest.dsse.json`이 있으면 이 파일도 함께 검사하고, 검증에 실패하면 birth를 거부한다. 서명은 `<registryDir>/identity/authorized-keys.jsonl`에 그 발행자로 등록된 키로 검증되어야 하며, 서명 대상은 실제로 읽은 두 파일이어야 한다. 또한 `<registryDir>/identity/activation-policy.json`이 그 발행자에게 매니페스트의 kind와 ref에서 대상 `recipe-publication`의 `publish` 권한을 여전히 부여하고 있어야 하며, 권한이나 정책 파일이 없거나 정책의 `default`가 `"deny"`가 아니면 birth를 거부한다. `--require-attestation`을 지정하면 `manifest.dsse.json`이 없는 발행물도 거부한다. 세 파일은 각각 한 번만 읽으며, 그 바이트를 그대로 해시하고 검증해 birth한다(검증 대상과 birth 대상이 달라지는 일을 막는다).
+1. 거버넌스를 거친 정의의 **출처를 검증한다** — 레지스트리 원시 바이트의 SHA-256을 다시 계산해 같은 디렉터리의 `manifest.json`과 비교하며, 일치하지 않으면 **birth를 거부한다**. 발행물에 Bifrost의 발행자 증명 `manifest.dsse.json`이 있으면 이 파일도 함께 검사하고, 검증에 실패하면 birth를 거부한다. 서명은 `<registryDir>/identity/authorized-keys.jsonl`에 그 발행자로 등록된 키로 검증되어야 하며, 서명 대상은 실제로 읽은 두 파일이어야 한다. 또한 `<registryDir>/identity/activation-policy.json`이 그 발행자에게 매니페스트의 kind와 ref에서 대상 `recipe-publication`의 `publish` 권한을 여전히 부여하고 있어야 하며, 권한이나 정책 파일이 없거나 정책의 `default`가 `"deny"`가 아니면 birth를 거부한다. `--allow-unsigned-recipe`를 지정하지 않으면 `manifest.dsse.json`이 없는 발행물도 거부한다. 세 파일은 각각 한 번만 읽으며, 그 바이트를 그대로 해시하고 검증해 birth한다(검증 대상과 birth 대상이 달라지는 일을 막는다).
 2. 검증된 정의가 **바이트 단위 그대로** 들어간 `governed_definition` `Bytes` 메트릭을 포함해 Sparkplug B **NBIRTH**를 발행한다(손실이 발생하는 Tahu UDT Template은 바이트가 일치하지 않는다).
 3. OPC-UA로 읽은 실시간 `Line1/Mixer1.*` 샘플마다 거버넌스를 거친 정의(멤버 이름 + 타입)와 대조해 **송출 검증(egress-validate)**을 하고, 규격에 맞지 않는 메트릭은 **NDATA**를 발행하기 전에 **버린다**.
 
@@ -40,7 +40,7 @@ java -jar target/muninn.jar host <mqttUrl> state <hostId> <online> <timestamp>
 java -jar target/muninn.jar host <mqttUrl> rebirth <group> <edge>
 ```
 
-`feed`의 `--require-attestation` 플래그를 지정하면 `manifest.dsse.json`이 없는 미서명 레시피 발행물을 거부하고, `--hierarchy`를 함께 주면 승인 증명이나 head 증명이 없는 미서명 계층 릴리스도 거부한다. `--allow-unsigned-recipe`는 미서명 레시피 발행물을 콘텐츠 해시 검증만으로 허용하고, `--allow-unsigned-hierarchy`는 미서명 계층 릴리스를 릴리스 해시 체인 검증만으로 허용한다. 허용 플래그는 `--require-attestation`의 범위를 좁히므로, `--require-attestation --allow-unsigned-recipe`를 지정하면 서명된 계층은 계속 요구하면서 미서명 레시피는 받아들인다. 증명 파일이 있으면 항상 검증하며, 허용 플래그는 파일이 없을 때 어떻게 처리할지만 정한다. 세 플래그를 모두 주지 않으면 현재는 미서명 입력도 해시 검증만으로 통과한다. 이 기본값은 앞으로 미서명 입력을 거부하도록 바뀔 예정이므로, 미서명 입력을 넘기는 호출 측은 실행이 기본값에 의존하지 않도록 허용 플래그를 직접 지정해야 한다. Muninn은 시작할 때 서명이 검증되면 "attested by <publisher>"를, 미서명 발행물이면 서명이 없어 콘텐츠 해시만 확인했다는 메시지를 출력한다. `--session` 모드에서는 birth와 rebirth 때마다 같은 검증을 다시 거친다.
+`feed`는 플래그를 따로 주지 않아도 `manifest.dsse.json`이 없는 미서명 레시피 발행물을 거부하고, `--hierarchy`를 함께 주면 승인 증명이나 head 증명이 없는 미서명 계층 릴리스도 거부한다. 거부할 때는 MQTT나 OPC-UA에 연결하기 전에 종료 코드 1로 종료한다. `--allow-unsigned-recipe`는 미서명 레시피 발행물을 콘텐츠 해시 검증만으로 허용하고, `--allow-unsigned-hierarchy`는 미서명 계층 릴리스를 릴리스 해시 체인 검증만으로 허용한다. 한쪽 허용 플래그를 주어도 다른 쪽의 증명 요구는 그대로 남는다. `--require-attestation`은 이미 기본 동작이므로 단독으로 지정해도 달라지는 점은 없지만, 기존 호출 측이 실패하지 않도록 계속 받아들인다. 허용 플래그와 함께 쓰면 그 플래그가 허용하는 입력은 여전히 받아들인다. 증명 파일이 있으면 항상 검증하며, 허용 플래그는 파일이 없을 때 어떻게 처리할지만 정한다. Muninn은 시작할 때 서명이 검증되면 "attested by <publisher>"를, 미서명 발행물이면 서명이 없어 콘텐츠 해시만 확인했다는 메시지를 출력한다. `--session` 모드에서는 birth와 rebirth 때마다 같은 검증을 다시 거친다.
 
 `--max-cycles`와 `--primary-host`는 `--session`과 함께 지정할 때만 받아들인다(그 외에는 종료 코드 2).
 
@@ -62,7 +62,7 @@ Muninn은 공개된 규약만 따르며 UMH 코드나 의존성은 없다(UMH의
 
 검증 체인은 Bifrost 외부의 모든 소비자가 릴리스를 검증하는 방식과 같으며, 각 단계는 원시 바이트 SHA-256으로 검증한다. `heads/<stream>.json`에는 `releases/<id>/<version>/release.json`과 그 다이제스트가 적혀 있고, `release.json`에는 각 페이로드 파일과 다이제스트 목록이 들어 있으며, 페이로드의 `proposal.json`에는 단일 `equipment-hierarchy` 파일 이름이 적혀 있다. Bifrost 코드 없이 Muninn 자체 리더로 읽는다.
 
-해시 체인 다음에는 Bifrost가 매핑 릴리스에 남기는 두 가지 증명도 파일이 있으면 Muninn 자체 코드로 함께 검사한다. `<mappingsDir>` 아래의 승인 증명 `attestations/<approvalId>.dsse.json`에서는 승인 영수증의 `proposedBy`와 `approvedBy`가 `identity/authorized-keys.jsonl`에 등록된 서로 다른 두 키로 서명했는지, 서명된 statement의 predicate가 `release.json`의 승인 영수증과 같은지, 서명 대상이 `release.json`의 `files[]` 목록과 같은지 확인한다. head 증명 `head-attestations/<stream>.dsse.json`에서는 `publishedBy`와 `approvedBy`가 등록된 서로 다른 두 키로 서명했는지, head 버전 체인과 승인 ID가 일치하는지, 서명 대상이 head 파일과 그 파일이 가리키는 `release.json`인지, `identity/activation-policy.json`이 대상 `mapping-publication`, kind `mapping-release`, 요청한 스트림 ref의 `publish`와 `approve` 권한을 두 주체에게 여전히 부여하는지, 검증 측 시각이 `expires` 이전이며 `signedAt`보다 24시간을 넘어 뒤처지지 않았는지 확인한다. 키 목록과 정책 파일은 `<mappingsDir>`의 상위 디렉터리인 레지스트리 루트에서 읽으며, `streamId`가 요청한 스트림과 다른 릴리스도 거부한다. 증명이 있는데 검증에 실패하면 MQTT나 OPC-UA에 연결하기 전에 종료 코드 1로 중단한다. 레시피 발행자 증명에도 쓰는 `--require-attestation`을 지정하면 승인 증명이나 head 증명이 없는 경우도 거부하며, 지정하지 않으면 미서명 head는 해시 체인만 통과해도 허용한다. `--allow-unsigned-hierarchy`는 이 계층 증명 요구만 풀고 레시피 증명 요구는 그대로 둔다.
+해시 체인 다음에는 Bifrost가 매핑 릴리스에 남기는 두 가지 증명도 파일이 있으면 Muninn 자체 코드로 함께 검사한다. `<mappingsDir>` 아래의 승인 증명 `attestations/<approvalId>.dsse.json`에서는 승인 영수증의 `proposedBy`와 `approvedBy`가 `identity/authorized-keys.jsonl`에 등록된 서로 다른 두 키로 서명했는지, 서명된 statement의 predicate가 `release.json`의 승인 영수증과 같은지, 서명 대상이 `release.json`의 `files[]` 목록과 같은지 확인한다. head 증명 `head-attestations/<stream>.dsse.json`에서는 `publishedBy`와 `approvedBy`가 등록된 서로 다른 두 키로 서명했는지, head 버전 체인과 승인 ID가 일치하는지, 서명 대상이 head 파일과 그 파일이 가리키는 `release.json`인지, `identity/activation-policy.json`이 대상 `mapping-publication`, kind `mapping-release`, 요청한 스트림 ref의 `publish`와 `approve` 권한을 두 주체에게 여전히 부여하는지, 검증 측 시각이 `expires` 이전이며 `signedAt`보다 24시간을 넘어 뒤처지지 않았는지 확인한다. 키 목록과 정책 파일은 `<mappingsDir>`의 상위 디렉터리인 레지스트리 루트에서 읽으며, `streamId`가 요청한 스트림과 다른 릴리스도 거부한다. 증명이 있는데 검증에 실패하면 MQTT나 OPC-UA에 연결하기 전에 종료 코드 1로 중단한다. 기본으로 승인 증명이나 head 증명이 없는 경우도 거부하며, `--allow-unsigned-hierarchy`를 지정해야 미서명 head를 해시 체인 검증만으로 허용한다. `--allow-unsigned-hierarchy`는 이 계층 증명 요구만 풀고 레시피 증명 요구는 그대로 둔다.
 
 `--hierarchy-floor <file>`을 지정하면 레지스트리 밖에 둔 파일에 스트림별로 이 Muninn이 신뢰한 최고 head 버전과 그 head 파일의 SHA-256을 기록한다. 기록된 값보다 낮은 head 버전, 같은 버전이지만 바이트가 다른 head 파일, 서명된 head를 한 번이라도 확인한 스트림의 미서명 head는 모두 거부하며, 더 높은 버전은 나머지 검사를 모두 통과한 뒤에 기록한다. 이 파일이 없으면 서명이 유효하고 만료되지 않은 채 이전 버전으로 되돌아간 head도 통과한다(Bifrost는 자체 앵커로 이를 걸러 내지만 Muninn은 그 앵커를 읽지 않는다). 시작할 때 Muninn은 승인과 head의 증명 여부, head 버전, 두 서명자와 만료 시각을 출력하며, 미서명 head이면 해시 체인만 확인했다고 알린다. `--session` 모드에서는 매 birth와 rebirth마다 같은 검사를 반복한다.
 
@@ -113,6 +113,7 @@ Muninn은 모든 인스턴스 멤버에서 값만 꺼내지 않고 OPC UA DataVa
 - 그 릴리스의 계층 파일 사본에서 1바이트를 바꾼 경우 거부(종료 코드 1)
 - `build/gate` 아래에 키, 신뢰 앵커, 정책을 만들고(서명된 결과물은 커밋하지 않음) Bifrost 자체 CLI로 레시피는 서명해 발행하고 계층 릴리스는 승인 증명과 head 증명을 붙여 발행한 뒤 `feed --require-attestation`이 birth하고 두 증명을 모두 로그에 기록
 - `--require-attestation`을 지정했을 때 미서명 레시피 거부(종료 코드 1)
+- 증명 플래그를 지정하지 않았을 때 미서명 레시피 거부(종료 코드 1)
 - `--require-attestation --allow-unsigned-recipe`를 지정했을 때 미서명 레시피는 서명된 계층과 함께 주면 통과하고 미서명 계층과 함께 주면 거부(종료 코드 1)되어 두 플래그가 별개로 동작함을 확인
 
 같은 브로커에서 `--session` 동작도 입증한다.
@@ -129,7 +130,7 @@ Docker Desktop과 비어 있는 호스트 포트 1883이 필요하다.
 
 - **세션 수명 주기와 전달**: 단발 실행이 기본이며, `--session`으로 지속 에지 노드를 실행한다. 브로커 연결이 끊긴 뒤 세션이 스스로 재연결하지 않는다. 브로커가 Will을 발행하고 프로세스는 종료 코드 2로 끝나며, 슈퍼바이저(systemd, 컨테이너 재시작 정책)가 다시 시작하면 재시작된 프로세스는 새 birth를 발행하는 새 세션이 된다. store-and-forward는 없다. Primary Host가 오프라인인 동안에는 샘플링도 버퍼링도 하지 않는다. 매 주기 모든 데이터 메시지에는 규격에 맞는 멤버 전체가 들어간다(report-by-exception 없음).
 - **송출 검증은 범위가 아니라 구조와 타입만 확인한다** — 공학 범위(engineering range)가 아니라 멤버 이름 + `MetricDataType`으로 걸러낸다(범위는 Bifrost spec 게이트에서 다루는 설계 시점 거버넌스 영역이다).
-- **출처 검증 = 콘텐츠 해시 대조와 선택적 발행자 증명** — 미서명 발행물은 콘텐츠 해시만 대조하므로 누가 발행했는지가 아니라 발행 이후 무결성만 확인한다. 서명된 발행물은 등록된 어느 발행자가 그 바이트를 발행했는지까지 증명하며, Bifrost 정책(`<registryDir>/identity/activation-policy.json`)이 그 발행자에게 여전히 `publish` 권한을 부여하는지도 확인한다(권한을 제거하면 다음 birth가 거부된다). 다만 이 버전이 Bifrost 활성화 원장에서 활성화된 버전인지, 이전 버전으로 되돌아가는 것은 아닌지(Muninn은 명령줄에서 받은 버전을 그대로 공급한다)는 검사하지 않는다. Bifrost는 레시피(MasterSpec)만 활성화하고 Muninn이 birth하는 UDT 정의는 활성화할 수 없어, 이를 가리키는 원장 항목이 없기 때문이다. `--hierarchy` 릴리스 체인은 이제 Bifrost의 승인 증명과 head 증명을 검사하지만, 서명이 유효하고 만료되지 않은 채 이전 버전으로 되돌아간 head는 `--hierarchy-floor`를 지정해야 거부한다(Bifrost의 자체 앵커는 읽지 않는다).
+- **출처 검증 = 콘텐츠 해시 대조와 발행자 증명** — 기본으로 발행자 증명을 요구하며, `--allow-unsigned-recipe`로 허용한 미서명 발행물은 콘텐츠 해시만 대조하므로 누가 발행했는지가 아니라 발행 이후 무결성만 확인한다. 서명된 발행물은 등록된 어느 발행자가 그 바이트를 발행했는지까지 증명하며, Bifrost 정책(`<registryDir>/identity/activation-policy.json`)이 그 발행자에게 여전히 `publish` 권한을 부여하는지도 확인한다(권한을 제거하면 다음 birth가 거부된다). 다만 이 버전이 Bifrost 활성화 원장에서 활성화된 버전인지, 이전 버전으로 되돌아가는 것은 아닌지(Muninn은 명령줄에서 받은 버전을 그대로 공급한다)는 검사하지 않는다. Bifrost는 레시피(MasterSpec)만 활성화하고 Muninn이 birth하는 UDT 정의는 활성화할 수 없어, 이를 가리키는 원장 항목이 없기 때문이다. `--hierarchy` 릴리스 체인은 이제 Bifrost의 승인 증명과 head 증명을 검사하지만, 서명이 유효하고 만료되지 않은 채 이전 버전으로 되돌아간 head는 `--hierarchy-floor`를 지정해야 거부한다(Bifrost의 자체 앵커는 읽지 않는다).
 - 단일 브로커 / 단일 에지 / 단일 인스턴스 / localhost.
 
 ## 의존성
