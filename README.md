@@ -1,26 +1,26 @@
 [![CI](https://github.com/yggdrasil-iiot/muninn/actions/workflows/ci.yml/badge.svg)](https://github.com/yggdrasil-iiot/muninn/actions/workflows/ci.yml)
 
-Muninn — the northbound **feeder** of the Yggdrasil IIoT governance portfolio: it consumes a *governed* equipment definition, proves the bytes it will publish are the ones governance admitted, and streams live OPC-UA instance data to a Sparkplug B / MQTT UNS. It is a separate app, coupled to the rest only by a published data/wire contract — **zero shared code** (its own value types, its own SHA-256/manifest).
+Muninn — Yggdrasil IIoT 거버넌스 포트폴리오의 노스바운드(northbound) **피더(feeder)**: *거버넌스를 거친* 설비 정의를 받아 발행할 바이트가 거버넌스를 통과한 바이트와 같음을 증명하고, 실시간 OPC-UA 인스턴스 데이터를 Sparkplug B / MQTT UNS로 스트리밍한다. 나머지 구성요소와는 공개된 데이터/와이어 계약만으로 연동되는 별도 앱이며, **공유 코드는 전혀 없다**(자체 값 타입, 자체 SHA-256/manifest).
 
-## Role in the governance spine
+## 거버넌스 축에서의 역할
 
 ```
 Mimir (model) ──▶ Bifrost (govern) ──▶ Muninn (feed the UNS)
 ```
 
-Mimir (Mímir) derives a canonical UDT definition, Bifrost's gates admit + provenance-publish it, and **Muninn**:
+Mimir (Mímir)가 기준 UDT 정의를 도출하고 Bifrost 게이트가 이를 통과시켜 출처 정보(provenance)와 함께 발행하면, **Muninn**은 다음 순서로 동작한다.
 
-1. **Provenance-verifies** the governed definition — recomputes SHA-256 over the raw registry bytes, compares to the sibling `manifest.json`, and **refuses to birth** on mismatch (no verify-one-birth-another).
-2. Emits a Sparkplug B **NBIRTH** whose `governed_definition` `Bytes` metric carries the **byte-exact** verified definition (a lossy Tahu UDT Template would not be byte-equal).
-3. **Egress-validates** each live `Line1/Mixer1.*` sample it reads over OPC-UA against the governed definition (member name + type) and **drops** non-conformant metrics before publishing **NDATA**.
+1. 거버넌스를 거친 정의의 **출처를 검증한다** — 레지스트리 원시 바이트의 SHA-256을 다시 계산해 같은 디렉터리의 `manifest.json`과 비교하며, 일치하지 않으면 **birth를 거부한다**(검증 대상과 birth 대상이 달라지는 일을 막는다).
+2. 검증된 정의가 **바이트 단위 그대로** 들어간 `governed_definition` `Bytes` 메트릭을 포함해 Sparkplug B **NBIRTH**를 발행한다(손실이 발생하는 Tahu UDT Template은 바이트가 일치하지 않는다).
+3. OPC-UA로 읽은 실시간 `Line1/Mixer1.*` 샘플마다 거버넌스를 거친 정의(멤버 이름 + 타입)와 대조해 **송출 검증(egress-validate)**을 하고, 규격에 맞지 않는 메트릭은 **NDATA**를 발행하기 전에 **버린다**.
 
-## Build
+## 빌드
 
 ```bash
 mvn install        # Java 17; shades an executable target/muninn.jar
 ```
 
-## Run
+## 실행
 
 ```bash
 # Feed: provenance-verify -> NBIRTH -> sample OPC-UA instance -> egress-validate -> NDATA
@@ -38,93 +38,93 @@ java -jar target/muninn.jar host <mqttUrl> state <hostId> <online> <timestamp>
 java -jar target/muninn.jar host <mqttUrl> rebirth <group> <edge>
 ```
 
-`--max-cycles` and `--primary-host` are accepted only together with `--session` (otherwise exit 2).
+`--max-cycles`와 `--primary-host`는 `--session`과 함께 지정할 때만 받아들인다(그 외에는 종료 코드 2).
 
-`observe` prints one line per received message: `[OBSERVE] <type> seq=<n> bdSeq=<n>`, omitting each field when absent from the payload.
+`observe`는 수신한 메시지마다 `[OBSERVE] <type> seq=<n> bdSeq=<n>` 형식으로 한 줄씩 출력하며, 페이로드에 없는 필드는 생략한다.
 
-`host state` publishes the host's STATE JSON `{"online":..,"timestamp":..}` on `spBv1.0/STATE/<hostId>` (QoS 1, retained). `host rebirth` publishes an NCMD with `Node Control/Rebirth = true`.
+`host state`는 호스트의 STATE JSON `{"online":..,"timestamp":..}`을 `spBv1.0/STATE/<hostId>`에 발행한다(QoS 1, retained). `host rebirth`는 `Node Control/Rebirth = true`를 포함한 NCMD를 발행한다.
 
-Exit codes: `0` ok · `1` governance-refuse (provenance mismatch, a hierarchy that does not verify, or a session whose definition or hierarchy no longer verifies at a rebirth) · `2` usage/error.
+종료 코드: `0` 정상 · `1` 거버넌스 거부(출처 불일치, 검증에 실패한 계층 구조, 또는 rebirth 시점에 정의나 계층 구조의 검증이 실패한 세션) · `2` 사용법 오류/에러.
 
-## ISA-95 location for the UNS
+## UNS용 ISA-95 위치
 
-Optional. Without `--hierarchy` the feed is byte-for-byte what it was: NBIRTH then NDATA on the edge node.
+선택 기능이다. `--hierarchy`가 없으면 피드는 기존과 바이트 단위로 동일하다. 에지 노드에서 NBIRTH 다음에 NDATA를 발행한다.
 
-With `--hierarchy <mappingsDir> <stream> <equipmentInstanceId>`, Muninn reads the ISA-95 equipment hierarchy (Tyr/Bifrost contract 2.23.0, `equipment-hierarchy`) from a mapping release Bifrost published, and publishes the equipment as a Sparkplug B device: NBIRTH unchanged (same `governed_definition` bytes), then DBIRTH (seq 1) and DDATA (seq 2) on `spBv1.0/<group>/{DBIRTH,DDATA}/<edge>/<device>`, carrying the same egress-validated members.
+`--hierarchy <mappingsDir> <stream> <equipmentInstanceId>`를 지정하면 Muninn은 Bifrost가 발행한 매핑 릴리스에서 ISA-95 설비 계층(Tyr/Bifrost 계약 2.23.0, `equipment-hierarchy`)을 읽고, 설비를 Sparkplug B 디바이스로 발행한다. NBIRTH는 변하지 않으며(동일한 `governed_definition` 바이트), 이어서 송출 검증을 통과한 동일한 멤버를 포함해 `spBv1.0/<group>/{DBIRTH,DDATA}/<edge>/<device>`에 DBIRTH(seq 1)와 DDATA(seq 2)를 발행한다.
 
-The device ID is the `equipmentInstanceId`s from the hierarchy root down to the instance, joined by `:` — e.g. `synthetic-site:record-line-a`. This is the form UMH's Sparkplug B input reads as a location path (its "Modified Parris Method": the device ID's colons become the dots of `location_path`, so the example becomes `synthetic-site.record-line-a`). Muninn's metric names (`Rpm`, `Temp`, ...) contain no separator, so UMH reads them as tag names with no virtual path.
+디바이스 ID는 계층 루트부터 인스턴스까지의 `equipmentInstanceId`를 `:`로 연결한 값이다(예: `synthetic-site:record-line-a`). UMH의 Sparkplug B 입력이 위치 경로로 해석하는 형식이다(UMH의 "Modified Parris Method"에서는 디바이스 ID의 콜론이 `location_path`의 점으로 바뀌어 위 예시는 `synthetic-site.record-line-a`가 된다). Muninn의 메트릭 이름(`Rpm`, `Temp`, ...)에는 구분자가 없으므로 UMH는 이를 가상 경로 없는 태그 이름으로 읽는다.
 
-Muninn follows the published convention only; it has no UMH code or dependency (UMH's README says Apache-2.0 while its 2025-12 Community/Enterprise license documents differ, so the format is the only thing taken).
+Muninn은 공개된 규약만 따르며 UMH 코드나 의존성은 없다(UMH의 README에는 Apache-2.0이라 적혀 있지만 2025-12 Community/Enterprise 라이선스 문서의 내용은 달라 형식만 채택했다).
 
-Verification chain, each link raw-byte SHA-256, the way any consumer outside Bifrost verifies a release: `heads/<stream>.json` names `releases/<id>/<version>/release.json` and its digest; `release.json` lists each payload file with its digest; the payload's `proposal.json` names the single `equipment-hierarchy` file. Muninn's own reader, no Bifrost code.
+검증 체인은 Bifrost 외부의 모든 소비자가 릴리스를 검증하는 방식과 같으며, 각 단계는 원시 바이트 SHA-256으로 검증한다. `heads/<stream>.json`에는 `releases/<id>/<version>/release.json`과 그 다이제스트가 적혀 있고, `release.json`에는 각 페이로드 파일과 다이제스트 목록이 들어 있으며, 페이로드의 `proposal.json`에는 단일 `equipment-hierarchy` 파일 이름이 적혀 있다. Bifrost 코드 없이 Muninn 자체 리더로 읽는다.
 
-Muninn **refuses** (exit 1) before any MQTT or OPC-UA connect when: a digest does not match; a file is missing or not listed; the release has zero or several hierarchies; the document is not `equipment-hierarchy` 2.23.0; the instance is not in the hierarchy; a parent is missing; a cycle; a path deeper than 64; a stream or head segment that would leave the mappings directory; an ID containing `/` (cannot be a Sparkplug topic token) or `.` (UMH would read it as an extra level), or `:`, `+`, `#`. The contract's ID pattern allows `/` and `.`, so such IDs are refused rather than rewritten.
+Muninn은 다음 경우 MQTT나 OPC-UA에 연결하기 전에 **거부한다**(종료 코드 1). 다이제스트 불일치, 파일 누락 또는 목록 미등재, 릴리스에 계층이 없거나 여러 개인 경우, 문서가 `equipment-hierarchy` 2.23.0이 아닌 경우, 계층에 인스턴스가 없는 경우, 상위 노드 누락, 순환 구조, 깊이 64를 초과하는 경로, 매핑 디렉터리 밖으로 벗어나는 stream 또는 head 세그먼트, ID에 `/`(Sparkplug 토픽 토큰이 될 수 없음)·`.`(UMH가 추가 계층으로 해석함)·`:`·`+`·`#`가 포함된 경우다. 계약의 ID 패턴에서는 `/`와 `.`이 허용되므로, Muninn은 이런 ID를 고쳐 쓰지 않고 거부한다.
 
-## Persistent Sparkplug session
+## 지속 Sparkplug 세션
 
-`--session <periodMs>` turns the feed into a persistent Sparkplug B 3.0 edge-node session. Without `--session`, the feed remains a one-shot run (used by Bifrost's gates).
+`--session <periodMs>`를 지정하면 피드가 지속 Sparkplug B 3.0 에지 노드 세션으로 동작한다. `--session`이 없으면 단발 실행(one-shot)으로 유지된다(Bifrost 게이트가 이 방식을 사용한다).
 
-The governed inputs are verified once before any MQTT or OPC-UA connect, exactly as in the one-shot feeder. A refusal exits 1 before connecting.
+단발 피더와 똑같이, MQTT나 OPC-UA에 연결하기 전에 거버넌스 입력을 한 번 검증한다. 거부되면 연결 전에 종료 코드 1로 끝난다.
 
-Every MQTT CONNECT is a clean session with client ID `muninn-edge-<edge>`, carrying an NDEATH Will (QoS 1, not retained) with an Int64 `bdSeq` metric. The NBIRTH carries the same `bdSeq`. The next CONNECT increments `bdSeq`, wrapping from 255 to 0.
+모든 MQTT CONNECT는 클라이언트 ID `muninn-edge-<edge>`를 쓰는 클린 세션이며, Int64 `bdSeq` 메트릭이 들어간 NDEATH Will(QoS 1, retained 아님)을 포함한다. NBIRTH에도 같은 `bdSeq`가 들어간다. 다음 CONNECT에서는 `bdSeq`가 1 증가하며, 255 다음에는 0으로 돌아간다.
 
-NBIRTH has `seq` 0 and carries `bdSeq`, the same byte-exact `governed_definition` metric as the one-shot, and `Node Control/Rebirth = false`. With `--hierarchy`, DBIRTH follows. Every subsequent message increments `seq` by 1, wrapping from 255 to 0. NDEATH carries no `seq`.
+NBIRTH의 `seq`는 0이며, `bdSeq`, 단발 실행과 바이트 단위로 같은 `governed_definition` 메트릭, `Node Control/Rebirth = false`가 포함된다. `--hierarchy`가 있으면 이어서 DBIRTH가 발행된다. 이후 모든 메시지에서는 `seq`가 1씩 증가하며, 255 다음에는 0으로 돌아간다. NDEATH에는 `seq`가 없다.
 
-Every `periodMs`, the session samples the OPC-UA instance, egress-validates the samples as the one-shot does, and publishes NDATA (or DDATA with `--hierarchy`).
+세션은 `periodMs`마다 OPC-UA 인스턴스를 샘플링하고, 단발 실행과 같은 방식으로 샘플을 송출 검증한 뒤 NDATA(`--hierarchy`가 있으면 DDATA)를 발행한다.
 
-An NCMD with `Node Control/Rebirth = true` makes the session read and verify the registry (and hierarchy, when given) again, then publish a complete NBIRTH (`seq` 0, same `bdSeq`) and DBIRTH. If the inputs no longer verify, the session publishes NDEATH, disconnects, and exits 1. A rebirth request before the first birth is ignored. Every other NCMD metric and every DCMD is ignored: Muninn reads the plant and never writes to it.
+`Node Control/Rebirth = true`가 들어간 NCMD를 받으면 세션은 레지스트리(지정된 경우 계층 포함)를 다시 읽어 검증한 뒤 완전한 NBIRTH(`seq` 0, 같은 `bdSeq`)와 DBIRTH를 발행한다. 입력이 더 이상 검증을 통과하지 못하면 세션은 NDEATH를 발행하고 연결을 끊은 뒤 종료 코드 1로 끝난다. 첫 birth 이전의 rebirth 요청은 무시한다. 그 밖의 모든 NCMD 메트릭과 모든 DCMD는 무시한다. Muninn은 설비 데이터를 읽기만 할 뿐 결코 쓰지 않는다.
 
-With `--primary-host <hostId>`, the session subscribes to `spBv1.0/STATE/<hostId>` and publishes no birth until that host's STATE says `online: true`. A STATE `online: false` whose timestamp is at least that of the last `online: true` makes the session publish NDEATH, disconnect, connect again with the next `bdSeq`, and wait for the host. An older `online: false` is ignored.
+`--primary-host <hostId>`를 지정하면 세션은 `spBv1.0/STATE/<hostId>`를 구독하고, 지정한 호스트의 STATE가 `online: true`가 될 때까지 birth를 발행하지 않는다. 타임스탬프가 마지막 `online: true`의 타임스탬프 이상인 STATE `online: false`를 받으면 세션은 NDEATH를 발행하고 연결을 끊은 뒤, 다음 `bdSeq`로 다시 연결해 호스트를 기다린다. 그보다 이전 타임스탬프의 `online: false`는 무시한다.
 
-`--max-cycles N` ends the session after N data messages and exits 0. Ctrl-C (or any JVM shutdown) ends it as well. Both publish NDEATH before disconnecting. If the process dies without that, the broker publishes the Will NDEATH.
+`--max-cycles N`을 지정하면 데이터 메시지 N개를 발행한 뒤 세션이 끝나고 종료 코드 0으로 종료한다. Ctrl-C(또는 모든 JVM 종료)로도 세션이 끝난다. 두 경우 모두 연결을 끊기 전에 NDEATH를 발행한다. 이를 거치지 않고 프로세스가 죽으면 브로커가 Will NDEATH를 발행한다.
 
-One thread owns every decision: MQTT callbacks and the shutdown hook only queue events (rebirth, host state, lost connection, stop), and the session loop takes them between data cycles. A rebirth or a host going offline never interleaves with a publish.
+단일 스레드가 모든 판단을 맡는다. MQTT 콜백과 종료 훅(shutdown hook)은 이벤트(rebirth, 호스트 상태, 연결 끊김, 중지)를 큐에 넣기만 하고, 세션 루프가 데이터 주기 사이에 이벤트를 꺼내 처리한다. rebirth나 호스트 오프라인 전환이 발행 작업 도중에 끼어드는 일은 없다.
 
-## Sample quality and timestamps
+## 샘플 품질과 타임스탬프
 
-Muninn preserves the entire OPC UA DataValue for every instance member rather than just the value. Every sample metric published in DBIRTH, NDATA, and DDATA includes explicit OPC UA quality metadata alongside requested source and server timestamps.
+Muninn은 모든 인스턴스 멤버에서 값만 꺼내지 않고 OPC UA DataValue 전체를 보존한다. DBIRTH, NDATA, DDATA로 발행하는 모든 샘플 메트릭에는 요청한 소스·서버 타임스탬프와 함께 명시된 OPC UA 품질 메타데이터가 포함된다.
 
-| Field | Type | Rule |
+| 필드 | 타입 | 규칙 |
 | :--- | :--- | :--- |
-| `Quality` | Int32 | Sparkplug B 3.0 well-known property: 0 (BAD) when StatusCode severity is Bad or reserved; 500 (STALE) for `Uncertain_LastUsableValue`; 192 (GOOD) for Good and all other Uncertain codes. Always present. |
-| `ua_statuscode` | UInt32 | Raw 32-bit StatusCode containing all severity, sub-code, and flag bits. Always present. |
-| `ua_server_timestamp` | UInt64 | OPC UA server timestamp in epoch milliseconds. Omitted when the server returns none. |
-| `timestamp` | UInt64 | Metric timestamp carrying the OPC UA source timestamp in epoch milliseconds. Omitted when the server returns none; never populated with the send time. |
+| `Quality` | Int32 | Sparkplug B 3.0 표준 속성(well-known property)이다. StatusCode 심각도가 Bad 또는 reserved면 0 (BAD), `Uncertain_LastUsableValue`면 500 (STALE), Good과 그 밖의 모든 Uncertain 코드면 192 (GOOD)다. 항상 포함된다. |
+| `ua_statuscode` | UInt32 | 심각도, 하위 코드(sub-code), 플래그 비트를 모두 포함한 원시 32-bit StatusCode다. 항상 포함된다. |
+| `ua_server_timestamp` | UInt64 | 에포크 밀리초(epoch milliseconds) 단위의 OPC UA 서버 타임스탬프다. 서버가 값을 반환하지 않으면 생략한다. |
+| `timestamp` | UInt64 | 에포크 밀리초 단위의 OPC UA 소스 타임스탬프가 들어가는 메트릭 타임스탬프다. 서버가 값을 반환하지 않으면 생략하며, 전송 시각으로 채우지 않는다. |
 
-Downstream consumers requiring exact status codes should read `ua_statuscode`, while `Quality` offers a lossy projection for standard Sparkplug tooling. The payload-level timestamp continues to reflect the transmission time.
+정확한 상태 코드가 필요한 하위 소비자는 `ua_statuscode`를 읽어야 하며, `Quality`는 표준 Sparkplug 도구를 위한 손실 매핑 값이다. 페이로드 수준 타임스탬프는 기존대로 전송 시각을 반영한다.
 
-## Acceptance gate
+## 인수 게이트
 
-`scripts/run-muninn-gate.sh` composes a HiveMQ CE broker (Docker), the Bifrost sim's OPC-UA server, and Bifrost's `gates` jar to prove, end to end:
-- byte-exact NBIRTH;
-- all members reach NDATA;
-- every member (Rpm, Temp, Running, Secret) arrives with Quality 192, ua_statuscode 0, a source timestamp and a server timestamp from the live sim;
-- a bogus member is dropped by egress-validation;
-- a tampered registry is refused (exit 1);
-- with `--hierarchy` against a mapping release Bifrost published (committed under `src/test/resources/bifrost-mappings`, Bifrost's own synthetic plant), the NBIRTH stays byte-identical and all members arrive as DDATA on device `synthetic-site:record-line-a`;
-- one changed byte in a copy of that release's hierarchy file is refused (exit 1).
+`scripts/run-muninn-gate.sh`는 HiveMQ CE 브로커(Docker), Bifrost sim의 OPC-UA 서버, Bifrost의 `gates` jar를 조합해 다음을 종단 간(end to end)으로 입증한다.
+- 바이트 단위로 일치하는 NBIRTH
+- 모든 멤버의 NDATA 도달
+- 모든 멤버(Rpm, Temp, Running, Secret)가 Quality 192, ua_statuscode 0, 실시간 sim의 소스 타임스탬프 및 서버 타임스탬프를 포함해 도착
+- 송출 검증이 잘못된 멤버를 버림
+- 변조된 레지스트리 거부(종료 코드 1)
+- Bifrost가 발행한 매핑 릴리스(Bifrost 자체 합성 플랜트로 `src/test/resources/bifrost-mappings`에 커밋됨)에 `--hierarchy`를 적용했을 때 NBIRTH는 바이트 단위로 동일하게 유지되고, 모든 멤버가 디바이스 `synthetic-site:record-line-a`의 DDATA로 도착
+- 그 릴리스의 계층 파일 사본에서 1바이트를 바꾼 경우 거부(종료 코드 1)
 
-The gate also proves, against the same broker, for `--session`:
-- with `--max-cycles 4`: NBIRTH seq 0 bdSeq 0 byte-identical to the registry, NDATA seq 1 to 4, then NDEATH bdSeq 0 and exit 0;
-- an NCMD rebirth sent with the `host` subcommand: a second NBIRTH seq 0 with the same bdSeq, byte-identical, and data seq restarting at 1;
-- a registry copy changed under a live session: the rebirth is refused, NDEATH bdSeq 0, exit 1, no second NBIRTH;
-- the session process killed: the broker delivers the Will NDEATH bdSeq 0;
-- `--primary-host`: no birth until the host's STATE is online; an older offline STATE is ignored; offline publishes NDEATH; online again brings an NBIRTH with bdSeq 1;
-- the broker container stopped while a session started with `--primary-host` is still waiting for its host's STATE: the session ends with exit 2 and logs "broker connection lost".
+같은 브로커에서 `--session` 동작도 입증한다.
+- `--max-cycles 4`: 레지스트리와 바이트 단위로 동일한 NBIRTH(seq 0, bdSeq 0), NDATA seq 1부터 4까지, 이어서 NDEATH bdSeq 0 후 종료 코드 0
+- `host` 하위 명령으로 NCMD rebirth 전송: 같은 bdSeq의 바이트 일치 두 번째 NBIRTH(seq 0)가 발행되고 데이터 seq가 1부터 다시 시작
+- 실행 중인 세션 아래에서 레지스트리 사본 변경: rebirth 거부, NDEATH bdSeq 0, 종료 코드 1, 두 번째 NBIRTH 없음
+- 세션 프로세스 강제 종료: 브로커가 Will NDEATH bdSeq 0 전달
+- `--primary-host`: 호스트의 STATE가 online이 되기 전에는 birth 없음, 더 오래된 offline STATE 무시, offline 시 NDEATH 발행, 다시 online이 되면 bdSeq 1인 NBIRTH 발행
+- `--primary-host`로 시작한 세션이 호스트의 STATE를 기다리는 도중 브로커 컨테이너 중지: 세션이 종료 코드 2로 끝나고 "broker connection lost" 로그 출력
 
-Requires Docker Desktop + host port 1883 free.
+Docker Desktop과 비어 있는 호스트 포트 1883이 필요하다.
 
-## Honest scope
+## 솔직한 범위
 
-- **Session lifecycle and delivery**: one-shot is the default; `--session` provides the persistent edge node. The session does not reconnect by itself after the broker connection is lost: the broker publishes the Will and the process ends with exit 2, so a supervisor (systemd, a container restart policy) restarts it and the restart is a new session with a fresh birth. No store-and-forward: nothing is sampled or buffered while the Primary Host is offline. Every data message carries all conformant members each period (no report-by-exception).
-- **Egress validation is structural/type only, not range** — it filters by member name + `MetricDataType`, not engineering range (range is a design-time governance concern in Bifrost's spec gate).
-- **Provenance = content-hash vs a self-attested manifest** — integrity-since-publish, not authenticity (no signing / trust anchor). The `--hierarchy` release chain is read the same way: Bifrost's head attestation is not checked.
-- Single broker / single edge / single instance / localhost.
+- **세션 수명 주기와 전달**: 단발 실행이 기본이며, `--session`으로 지속 에지 노드를 실행한다. 브로커 연결이 끊긴 뒤 세션이 스스로 재연결하지 않는다. 브로커가 Will을 발행하고 프로세스는 종료 코드 2로 끝나며, 슈퍼바이저(systemd, 컨테이너 재시작 정책)가 다시 시작하면 재시작된 프로세스는 새 birth를 발행하는 새 세션이 된다. store-and-forward는 없다. Primary Host가 오프라인인 동안에는 샘플링도 버퍼링도 하지 않는다. 매 주기 모든 데이터 메시지에는 규격에 맞는 멤버 전체가 들어간다(report-by-exception 없음).
+- **송출 검증은 범위가 아니라 구조와 타입만 확인한다** — 공학 범위(engineering range)가 아니라 멤버 이름 + `MetricDataType`으로 걸러낸다(범위는 Bifrost spec 게이트에서 다루는 설계 시점 거버넌스 영역이다).
+- **출처 검증 = 콘텐츠 해시와 자체 증명(self-attested) 매니페스트 대조** — 진위성(authenticity)이 아니라 발행 이후 무결성만 확인한다(서명이나 신뢰 앵커 없음). `--hierarchy` 릴리스 체인도 같은 방식으로 읽으며, Bifrost의 head 증명(attestation)은 검사하지 않는다.
+- 단일 브로커 / 단일 에지 / 단일 인스턴스 / localhost.
 
-## Dependencies
+## 의존성
 
-Eclipse Milo 1.1.8 (OPC-UA client) · Eclipse Tahu 1.0.14 (Sparkplug B) · Eclipse Paho v3 (MQTT) · Jackson 2.17 · Logback.
+Eclipse Milo 1.1.8 (OPC-UA 클라이언트) · Eclipse Tahu 1.0.14 (Sparkplug B) · Eclipse Paho v3 (MQTT) · Jackson 2.17 · Logback.
 
-## License
+## 라이선스
 
 [Apache License 2.0](LICENSE).
