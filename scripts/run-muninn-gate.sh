@@ -21,6 +21,15 @@
 #            src/test/resources/bifrost-mappings, Bifrost's own synthetic plant) keeps the NBIRTH
 #            byte-identical and moves the members to DDATA on device synthetic-site:record-line-a.
 #   HIER-TAMPER: one changed byte in a COPY of that release's hierarchy file -> REFUSE (exit 1).
+#   ATTESTED: a recipe Bifrost published signed and a hierarchy release with Bifrost's approval and head
+#            attestations (keys and policy made under build/gate, nothing signed is committed) -> feed
+#            under --require-attestation births, and logs both attestations.
+#   UNSIGNED-REFUSED: the unsigned recipe under --require-attestation -> REFUSE (exit 1).
+#   ALLOW-RECIPE: --require-attestation --allow-unsigned-recipe -> the unsigned recipe passes with the
+#            signed hierarchy, and is still refused with the unsigned one (exit 1): the two flags are
+#            separate.
+#   Every other case names --allow-unsigned-recipe and --allow-unsigned-hierarchy, so it does not
+#   depend on Muninn's default for unsigned input.
 #   SESSION: feed --session with --max-cycles: NBIRTH seq 0 bdSeq 0 (byte-identical), NDATA seq
 #            1..N, then NDEATH bdSeq 0 and exit 0.
 #   REBIRTH: an NCMD Node Control/Rebirth -> a second NBIRTH seq 0 with the same bdSeq, data seq
@@ -51,6 +60,7 @@ OBS_LOG="$WORK/observe.log"
 MUNINN_JAR="target/muninn.jar"
 SIM_JAR="../bifrost/sim/target/bifrost-sim.jar"
 GATES_JAR="../bifrost/gates/target/bifrost-gates.jar"
+HIER_BUNDLE="../bifrost/core/src/test/resources/mapping-fixtures/equipment-hierarchy"
 
 ENDPOINT="opc.tcp://localhost:48400"
 NS_URI="urn:bifrost:opcua:sim"
@@ -60,6 +70,8 @@ GROUP="Bifrost:Line1"
 EDGE="recipe-edge"
 REF="Line1-Mixer"
 VERSION="1.0.0"
+# The unsigned inputs below are allowed by name, whatever Muninn's default is.
+UNSIGNED=(--allow-unsigned-recipe --allow-unsigned-hierarchy)
 
 fail() {
   echo "[GATE] FAIL: $*"
@@ -202,7 +214,7 @@ wait_observer_ready || fail "observer never printed '[OBSERVE] subscribed'"
 
 set +e
 java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE"
+  "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}"
 code=$?
 set -e
 [ "$code" -eq 0 ] || fail "feed (happy) returned $code — expected 0"
@@ -235,7 +247,7 @@ wait_observer_ready || fail "drop: observer never printed '[OBSERVE] subscribed'
 
 set +e
 java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" --inject-bogus Secret
+  "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}" --inject-bogus Secret
 code=$?
 set -e
 [ "$code" -eq 0 ] || fail "feed (drop) returned $code — expected 0"
@@ -256,7 +268,7 @@ printf 'X' >> "$WORK/registry-tampered/recipe/$REF/$VERSION/recipe-setpoints.yam
 
 set +e
 java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_TAMPERED_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE"
+  "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}"
 code=$?
 set -e
 [ "$code" -eq 1 ] || fail "feed (tamper) returned $code — expected 1 (provenance refuse before MQTT connect)"
@@ -275,7 +287,7 @@ wait_observer_ready || fail "location: observer never printed '[OBSERVE] subscri
 
 set +e
 java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" --hierarchy "$MAPPINGS_WIN" hierarchy-line record-line-a
+  "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}" --hierarchy "$MAPPINGS_WIN" hierarchy-line record-line-a
 code=$?
 set -e
 [ "$code" -eq 0 ] || fail "feed (location) returned $code — expected 0"
@@ -301,11 +313,87 @@ cmp -s "$WORK/mappings-tampered/releases/release/1.0.0/payload/hierarchy/0.json"
 
 set +e
 java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" --hierarchy "$(cygpath -m "$(pwd)/$WORK/mappings-tampered")" hierarchy-line record-line-a
+  "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}" --hierarchy "$(cygpath -m "$(pwd)/$WORK/mappings-tampered")" hierarchy-line record-line-a
 code=$?
 set -e
 [ "$code" -eq 1 ] || fail "feed (hier-tamper) returned $code — expected 1 (refuse before MQTT connect)"
 echo "[GATE] HIER-TAMPER OK: hierarchy digest mismatch refused (exit 1), no birth"
+
+# ---------------------------------------------------------------------------
+# Attestation cases. The keys, the trust anchor and the policy are made here under build/gate (ignored by
+# git); the signed recipe and the signed hierarchy release are published by Bifrost's own CLI.
+echo "[GATE] ===== ATTESTED: signed recipe + signed hierarchy under --require-attestation -> birth ====="
+KEYS="$WORK/keys"
+SREG="$WORK/registry-signed"
+rm -rf "$KEYS" "$SREG" "$WORK/hier-bundle"
+mkdir -p "$KEYS" "$SREG/identity"
+KEYS_WIN="$(cygpath -m "$(pwd)/$KEYS")"
+SREG_WIN="$(cygpath -m "$(pwd)/$SREG")"
+: > "$SREG/identity/authorized-keys.jsonl"
+for who in alice proposer approver; do
+  java -jar "$GATES_JAR_WIN" identity keygen "$who" --out "$KEYS_WIN" 2>/dev/null | head -1 \
+    >> "$SREG/identity/authorized-keys.jsonl"
+done
+[ "$(wc -l < "$SREG/identity/authorized-keys.jsonl" | tr -d ' ')" = "3" ] || fail "attested: expected three registered keys"
+cat > "$SREG/identity/activation-policy.json" <<'JSON'
+{"version":"1","default":"deny","rules":[
+ {"id":"publish-recipe","principal":"alice","action":"publish","target":"recipe-publication","kind":"recipe-setpoints","ref":"Line1-Mixer"},
+ {"id":"publish-hierarchy","principal":"proposer","action":"publish","target":"mapping-publication","kind":"mapping-release","ref":"hierarchy-line"},
+ {"id":"approve-hierarchy","principal":"approver","action":"approve","target":"mapping-publication","kind":"mapping-release","ref":"hierarchy-line"}]}
+JSON
+java -jar "$GATES_JAR_WIN" provenance publish "$SREG_WIN" "$SRCREPO_WIN" Line1-Mixer-1.0.0.json "$REF" "$VERSION" \
+  --by alice --by-key "$KEYS_WIN/alice.key" >/dev/null || fail "attested: signed provenance publish failed"
+[ -f "$SREG/recipe/$REF/$VERSION/manifest.dsse.json" ] || fail "attested: no manifest.dsse.json after a signed publish"
+cp -r "$HIER_BUNDLE" "$WORK/hier-bundle"
+HIER_BUNDLE_WIN="$(cygpath -m "$(pwd)/$WORK/hier-bundle")"
+SIGNERS=(--by proposer --by-key "$KEYS_WIN/proposer.key" --approved-by approver --approved-by-key "$KEYS_WIN/approver.key")
+java -jar "$GATES_JAR_WIN" mapping approve "$SREG_WIN" "$HIER_BUNDLE_WIN" approval-1 "${SIGNERS[@]}" >/dev/null \
+  || fail "attested: mapping approve failed"
+java -jar "$GATES_JAR_WIN" mapping publish "$SREG_WIN" "$HIER_BUNDLE_WIN" release 1.0.0 --approval approval-1 \
+  "${SIGNERS[@]}" >/dev/null || fail "attested: mapping publish failed"
+[ -f "$SREG/mappings/head-attestations/hierarchy-line.dsse.json" ] || fail "attested: no head attestation after a signed publish"
+
+set +e
+java -jar "$MUNINN_JAR_WIN" feed "$SREG_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
+  "$MQTT_URL" "$GROUP" "$EDGE" --require-attestation --hierarchy "$SREG_WIN/mappings" hierarchy-line record-line-a \
+  > "$WORK/out/attested.log" 2>&1
+code=$?
+set -e
+[ "$code" -eq 0 ] || { cat "$WORK/out/attested.log"; fail "feed (attested) returned $code — expected 0"; }
+grep -q "$REF@$VERSION attested by alice" "$WORK/out/attested.log" || fail "attested: recipe not logged as attested by alice"
+grep -q "hierarchy hierarchy-line: approval approval-1 attested; head version 1 attested by proposer and approver" \
+  "$WORK/out/attested.log" || fail "attested: hierarchy attestations not logged"
+grep -q "device synthetic-site:record-line-a" "$WORK/out/attested.log" || fail "attested: no device line"
+echo "[GATE] ATTESTED OK: signed recipe and signed hierarchy births under --require-attestation"
+
+echo "[GATE] ===== UNSIGNED-REFUSED: unsigned recipe under --require-attestation -> REFUSE (exit 1) ====="
+set +e
+java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
+  "$MQTT_URL" "$GROUP" "$EDGE" --require-attestation > "$WORK/out/unsigned.log" 2>&1
+code=$?
+set -e
+[ "$code" -eq 1 ] || fail "feed (unsigned-refused) returned $code — expected 1"
+grep -q "\[MUNINN\] refuse" "$WORK/out/unsigned.log" || fail "unsigned-refused: no refusal logged"
+echo "[GATE] UNSIGNED-REFUSED OK: unsigned recipe refused (exit 1), no birth"
+
+echo "[GATE] ===== ALLOW-RECIPE: --allow-unsigned-recipe lifts the recipe check only ====="
+set +e
+java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
+  "$MQTT_URL" "$GROUP" "$EDGE" --require-attestation --allow-unsigned-recipe \
+  --hierarchy "$SREG_WIN/mappings" hierarchy-line record-line-a > "$WORK/out/allow-recipe.log" 2>&1
+code=$?
+set -e
+[ "$code" -eq 0 ] || { cat "$WORK/out/allow-recipe.log"; fail "feed (allow-recipe, signed hierarchy) returned $code — expected 0"; }
+grep -q "is unsigned: content hash checked" "$WORK/out/allow-recipe.log" || fail "allow-recipe: unsigned recipe not logged"
+set +e
+java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
+  "$MQTT_URL" "$GROUP" "$EDGE" --require-attestation --allow-unsigned-recipe \
+  --hierarchy "$MAPPINGS_WIN" hierarchy-line record-line-a > "$WORK/out/allow-recipe-hier.log" 2>&1
+code=$?
+set -e
+[ "$code" -eq 1 ] || fail "feed (allow-recipe, unsigned hierarchy) returned $code — expected 1"
+grep -q "\[MUNINN\] refuse" "$WORK/out/allow-recipe-hier.log" || fail "allow-recipe: unsigned hierarchy not refused"
+echo "[GATE] ALLOW-RECIPE OK: unsigned recipe allowed by name; the unsigned hierarchy is still refused"
 
 # ---------------------------------------------------------------------------
 # Session cases (feed --session). The observer logs one '[OBSERVE] <type> seq=.. bdSeq=..' line per
@@ -334,7 +422,7 @@ count_log() {  # $1=extended regex
 session_feed() {  # $1=registry dir  $@=extra flags; runs in the background, sets FEED_JOB
   local reg="$1"; shift
   java -jar "$MUNINN_JAR_WIN" feed "$reg" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-    "$MQTT_URL" "$GROUP" "$EDGE" "$@" > "$WORK/out/feed.log" 2>&1 &
+    "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}" "$@" > "$WORK/out/feed.log" 2>&1 &
   FEED_JOB=$!
 }
 
@@ -347,7 +435,7 @@ echo "[GATE] ===== SESSION: --session 300 --max-cycles 4 -> NBIRTH seq 0, NDATA 
 start_session_observer session
 set +e
 java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" --session 300 --max-cycles 4
+  "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}" --session 300 --max-cycles 4
 code=$?
 set -e
 [ "$code" -eq 0 ] || fail "session returned $code — expected 0"

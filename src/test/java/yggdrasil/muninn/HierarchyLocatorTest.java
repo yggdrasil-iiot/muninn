@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.stream.Stream;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -57,26 +58,26 @@ class HierarchyLocatorTest {
 
     private static String refuse(Path mappings, String stream, String equipment) {
         return assertThrows(ProvenanceException.class,
-                () -> HierarchyLocator.locate(mappings, stream, equipment)).getMessage();
+                () -> device(mappings, stream, equipment)).getMessage();
     }
 
     @Test
     void lineResolvesToRootToNodePath() throws Exception {
         assertEquals("synthetic-site:record-line-a",
-                HierarchyLocator.locate(fixture(), STREAM, "record-line-a"));
+                device(fixture(), STREAM, "record-line-a"));
         assertEquals("synthetic-site:record-line-b",
-                HierarchyLocator.locate(fixture(), STREAM, "record-line-b"));
+                device(fixture(), STREAM, "record-line-b"));
     }
 
     @Test
     void rootResolvesToItself() throws Exception {
-        assertEquals("synthetic-site", HierarchyLocator.locate(fixture(), STREAM, "synthetic-site"));
+        assertEquals("synthetic-site", device(fixture(), STREAM, "synthetic-site"));
     }
 
     /** UMH's Sparkplug B input turns a device ID's colons into the dots of its location path. */
     @Test
     void deviceIdReadsAsUmhLocationPath() throws Exception {
-        String device = HierarchyLocator.locate(fixture(), STREAM, "record-line-a");
+        String device = device(fixture(), STREAM, "record-line-a");
         assertEquals("spBv1.0/Bifrost:Line1/DDATA/recipe-edge/synthetic-site:record-line-a",
                 MqttPublisher.topic("Bifrost:Line1", "DDATA", "recipe-edge", device));
         assertEquals("synthetic-site.record-line-a", device.replace(':', '.'));
@@ -161,7 +162,7 @@ class HierarchyLocatorTest {
     void resealedChainStillResolves() throws Exception {
         Path m = copy();
         reseal(m, "hierarchy/0.json", "\"Line A\"", "\"Line X\"");
-        assertEquals("synthetic-site:record-line-a", HierarchyLocator.locate(m, STREAM, "record-line-a"));
+        assertEquals("synthetic-site:record-line-a", device(m, STREAM, "record-line-a"));
     }
 
     @Test
@@ -264,5 +265,9 @@ class HierarchyLocatorTest {
             assertTrue(assertThrows(ProvenanceException.class, () -> HierarchyLocator.path(h, "line"))
                     .getMessage().contains("cannot be a location level"), bad);
         }
+    }
+
+    private static String device(Path mappings, String stream, String equipment) throws ProvenanceException {
+        return HierarchyLocator.locate(mappings, stream, equipment, false, null, Instant.now()).device();
     }
 }

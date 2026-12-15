@@ -26,11 +26,6 @@ public final class ProvenanceVerifier {
     private ProvenanceVerifier() {
     }
 
-    public static VerifiedDefinition verify(Path registryDir, String ref, String version)
-            throws ProvenanceException {
-        return verify(registryDir, ref, version, false);
-    }
-
     public static VerifiedDefinition verify(Path registryDir, String ref, String version,
             boolean requireAttestation) throws ProvenanceException {
         Path dir = registryDir.resolve("recipe").resolve(ref).resolve(version);
