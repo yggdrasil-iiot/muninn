@@ -25,6 +25,7 @@
 #            attestations (keys and policy made under build/gate, nothing signed is committed) -> feed
 #            under --require-attestation births, and logs both attestations.
 #   UNSIGNED-REFUSED: the unsigned recipe under --require-attestation -> REFUSE (exit 1).
+#   DEFAULT-REFUSED: the unsigned recipe with no attestation flag at all -> REFUSE (exit 1).
 #   ALLOW-RECIPE: --require-attestation --allow-unsigned-recipe -> the unsigned recipe passes with the
 #            signed hierarchy, and is still refused with the unsigned one (exit 1): the two flags are
 #            separate.
@@ -375,6 +376,16 @@ set -e
 [ "$code" -eq 1 ] || fail "feed (unsigned-refused) returned $code — expected 1"
 grep -q "\[MUNINN\] refuse" "$WORK/out/unsigned.log" || fail "unsigned-refused: no refusal logged"
 echo "[GATE] UNSIGNED-REFUSED OK: unsigned recipe refused (exit 1), no birth"
+
+echo "[GATE] ===== DEFAULT-REFUSED: unsigned recipe with no attestation flag -> REFUSE (exit 1) ====="
+set +e
+java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
+  "$MQTT_URL" "$GROUP" "$EDGE" > "$WORK/out/default.log" 2>&1
+code=$?
+set -e
+[ "$code" -eq 1 ] || fail "feed (default-refused) returned $code — expected 1"
+grep -q "\[MUNINN\] refuse" "$WORK/out/default.log" || fail "default-refused: no refusal logged"
+echo "[GATE] DEFAULT-REFUSED OK: unsigned input is refused unless allowed by name"
 
 echo "[GATE] ===== ALLOW-RECIPE: --allow-unsigned-recipe lifts the recipe check only ====="
 set +e
