@@ -10,7 +10,7 @@ Mimir (model) ──▶ Bifrost (govern) ──▶ Muninn (feed the UNS)
 
 Mimir (Mímir)가 기준 UDT 정의를 도출하고 Bifrost 게이트가 이를 통과시켜 출처 정보(provenance)와 함께 발행하면, **Muninn**은 다음 순서로 동작한다.
 
-1. 거버넌스를 거친 정의의 **출처를 검증한다** — 레지스트리 원시 바이트의 SHA-256을 다시 계산해 같은 디렉터리의 `manifest.json`과 비교하며, 일치하지 않으면 **birth를 거부한다**(검증 대상과 birth 대상이 달라지는 일을 막는다).
+1. 거버넌스를 거친 정의의 **출처를 검증한다** — 레지스트리 원시 바이트의 SHA-256을 다시 계산해 같은 디렉터리의 `manifest.json`과 비교하며, 일치하지 않으면 **birth를 거부한다**. 발행물에 Bifrost의 발행자 증명 `manifest.dsse.json`이 있으면 이 파일도 함께 검사하고, 검증에 실패하면 birth를 거부한다. 서명은 `<registryDir>/identity/authorized-keys.jsonl`에 그 발행자로 등록된 키로 검증되어야 하며, 서명 대상은 실제로 읽은 두 파일이어야 한다. `--require-attestation`을 지정하면 `manifest.dsse.json`이 없는 발행물도 거부한다. 세 파일은 각각 한 번만 읽으며, 그 바이트를 그대로 해시하고 검증해 birth한다(검증 대상과 birth 대상이 달라지는 일을 막는다).
 2. 검증된 정의가 **바이트 단위 그대로** 들어간 `governed_definition` `Bytes` 메트릭을 포함해 Sparkplug B **NBIRTH**를 발행한다(손실이 발생하는 Tahu UDT Template은 바이트가 일치하지 않는다).
 3. OPC-UA로 읽은 실시간 `Line1/Mixer1.*` 샘플마다 거버넌스를 거친 정의(멤버 이름 + 타입)와 대조해 **송출 검증(egress-validate)**을 하고, 규격에 맞지 않는 메트릭은 **NDATA**를 발행하기 전에 **버린다**.
 
@@ -27,7 +27,7 @@ mvn install        # Java 17; shades an executable target/muninn.jar
 java -jar target/muninn.jar feed <registryDir> <ref> <version> <opcEndpoint> <nsUri> \
      <instanceNodeIdent> <mqttUrl> <group> <edge> [--inject-bogus <member>] \
      [--hierarchy <mappingsDir> <stream> <equipmentInstanceId>] \
-     [--session <periodMs> [--max-cycles N] [--primary-host <hostId>]]
+     [--session <periodMs> [--max-cycles N] [--primary-host <hostId>]] [--require-attestation]
 
 # Observe (gate harness): capture NBIRTH bytes + NDATA/DDATA member names (+ optional name=value)
 java -jar target/muninn.jar observe <mqttUrl> <group> <birthOutFile> <ndataOutFile> \
@@ -38,13 +38,15 @@ java -jar target/muninn.jar host <mqttUrl> state <hostId> <online> <timestamp>
 java -jar target/muninn.jar host <mqttUrl> rebirth <group> <edge>
 ```
 
+`feed`의 `--require-attestation` 플래그를 지정하면 `manifest.dsse.json`이 없는 미서명 발행물을 거부한다. 이 플래그를 주지 않으면 미서명 발행물도 콘텐츠 해시 검증만으로 통과한다. Muninn은 시작할 때 서명이 검증되면 "attested by <publisher>"를, 미서명 발행물이면 서명이 없어 콘텐츠 해시만 확인했다는 메시지를 출력한다. `--session` 모드에서는 birth와 rebirth 때마다 같은 검증을 다시 거친다.
+
 `--max-cycles`와 `--primary-host`는 `--session`과 함께 지정할 때만 받아들인다(그 외에는 종료 코드 2).
 
 `observe`는 수신한 메시지마다 `[OBSERVE] <type> seq=<n> bdSeq=<n>` 형식으로 한 줄씩 출력하며, 페이로드에 없는 필드는 생략한다.
 
 `host state`는 호스트의 STATE JSON `{"online":..,"timestamp":..}`을 `spBv1.0/STATE/<hostId>`에 발행한다(QoS 1, retained). `host rebirth`는 `Node Control/Rebirth = true`를 포함한 NCMD를 발행한다.
 
-종료 코드: `0` 정상 · `1` 거버넌스 거부(출처 불일치, 검증에 실패한 계층 구조, 또는 rebirth 시점에 정의나 계층 구조의 검증이 실패한 세션) · `2` 사용법 오류/에러.
+종료 코드: `0` 정상 · `1` 거버넌스 거부(출처 불일치나 발행자 증명 실패, 검증에 실패한 계층 구조, 또는 rebirth 시점에 정의나 계층 구조의 검증이 실패한 세션) · `2` 사용법 오류/에러.
 
 ## UNS용 ISA-95 위치
 
@@ -118,7 +120,7 @@ Docker Desktop과 비어 있는 호스트 포트 1883이 필요하다.
 
 - **세션 수명 주기와 전달**: 단발 실행이 기본이며, `--session`으로 지속 에지 노드를 실행한다. 브로커 연결이 끊긴 뒤 세션이 스스로 재연결하지 않는다. 브로커가 Will을 발행하고 프로세스는 종료 코드 2로 끝나며, 슈퍼바이저(systemd, 컨테이너 재시작 정책)가 다시 시작하면 재시작된 프로세스는 새 birth를 발행하는 새 세션이 된다. store-and-forward는 없다. Primary Host가 오프라인인 동안에는 샘플링도 버퍼링도 하지 않는다. 매 주기 모든 데이터 메시지에는 규격에 맞는 멤버 전체가 들어간다(report-by-exception 없음).
 - **송출 검증은 범위가 아니라 구조와 타입만 확인한다** — 공학 범위(engineering range)가 아니라 멤버 이름 + `MetricDataType`으로 걸러낸다(범위는 Bifrost spec 게이트에서 다루는 설계 시점 거버넌스 영역이다).
-- **출처 검증 = 콘텐츠 해시와 자체 증명(self-attested) 매니페스트 대조** — 진위성(authenticity)이 아니라 발행 이후 무결성만 확인한다(서명이나 신뢰 앵커 없음). `--hierarchy` 릴리스 체인도 같은 방식으로 읽으며, Bifrost의 head 증명(attestation)은 검사하지 않는다.
+- **출처 검증 = 콘텐츠 해시 대조와 선택적 발행자 증명** — 미서명 발행물은 콘텐츠 해시만 대조하므로 누가 발행했는지가 아니라 발행 이후 무결성만 확인한다. 서명된 발행물은 등록된 어느 발행자가 그 바이트를 발행했는지까지 증명한다. 다만 Bifrost 정책이 그 발행자에게 여전히 `publish` 권한을 부여하는지(Muninn은 Bifrost 정책을 읽지 않는다), 이 버전이 Bifrost 활성화 원장에서 활성화된 버전인지, 이전 버전으로 되돌아가는 것은 아닌지(Muninn은 명령줄에서 받은 버전을 그대로 공급한다)는 검사하지 않는다. `--hierarchy` 릴리스 체인도 여전히 해시로만 읽으며, Bifrost의 head 증명(attestation)은 검사하지 않는다.
 - 단일 브로커 / 단일 에지 / 단일 인스턴스 / localhost.
 
 ## 의존성
