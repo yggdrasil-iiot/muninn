@@ -225,8 +225,14 @@ public final class EdgeSession {
         born = false;
     }
 
+    /**
+     * The conformant samples. A member that cannot be read stays in as an explicit missing reading
+     * (Q-wire v1, W6), so the DBIRTH declares it as a missing metric (W7). The NBIRTH declares no
+     * members (it carries the governed definition), so W7 applies to the DBIRTH only.
+     */
     private List<SampledMember> conformant() throws Exception {
         List<SampledMember> ok = sampler.sample().stream()
+                .map(s -> EgressValidator.declared(s, birth.definition()))
                 .filter(s -> EgressValidator.conformant(s, birth.definition()))
                 .toList();
         return ok;

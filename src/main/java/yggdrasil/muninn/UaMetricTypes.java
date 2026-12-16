@@ -31,4 +31,17 @@ public final class UaMetricTypes {
         }
         return type;
     }
+
+    /**
+     * The mapped constant whose {@code .toString()} is the governed def's type literal (e.g.
+     * {@code "Double"}); {@code null} when the literal is outside Muninn's vocabulary.
+     */
+    public static MetricDataType named(String literal) {
+        for (MetricDataType type : BY_ID.values()) {
+            if (type.toString().equals(literal)) {
+                return type;
+            }
+        }
+        return null;
+    }
 }

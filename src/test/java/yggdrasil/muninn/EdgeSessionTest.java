@@ -391,4 +391,64 @@ class EdgeSessionTest {
                 "{\"online\":\"yes\",\"timestamp\":1700000000000}".getBytes(StandardCharsets.UTF_8)));
         assertNull(PahoTransport.translate("spBv1.0/STATE/host", "not json".getBytes(StandardCharsets.UTF_8)));
     }
+
+    // --- Q-wire v1, W6 and W7 ---
+
+    private static Metric named(Call c, String name) {
+        return c.payload().getMetrics().stream().filter(m -> name.equals(m.getName())).findFirst().orElseThrow();
+    }
+
+    @Test
+    void memberThatCannotBeReadAtBirthIsDeclaredInDbirthAsMissing() throws Exception {
+        Recording t = new Recording();
+        new EdgeSession(t, verifier("site:line"), () -> List.of(
+                new SampledMember("Rpm", MetricDataType.Double, 1535.0, 0L, null, null),
+                // The DataType attribute could not be read: the DBIRTH declares the definition's type.
+                SampledMember.missing("Running", null, SampledMember.READ_FAILED, null, null, null)),
+                "g", "e", null).run(new LinkedBlockingQueue<>(), 1, 1);
+
+        Call dbirth = t.published("DBIRTH").get(0);
+        assertEquals(List.of("Rpm", "Running"), dbirth.names());
+        Metric running = named(dbirth, "Running");
+        assertEquals(MetricDataType.Boolean, running.getDataType());
+        assertTrue(running.getIsNull());
+        assertNull(running.getValue());
+        assertEquals(SampledMember.READ_FAILED,
+                running.getProperties().getPropertyValue(SparkplugCodec.MISSING_REASON).getValue());
+        assertFalse(running.getProperties().containsKey(SparkplugCodec.UA_STATUSCODE));
+        assertFalse(running.getProperties().containsKey(SparkplugCodec.QUALITY));
+
+        // The NBIRTH declares no members: it carries the governed definition, bdSeq and Rebirth only.
+        assertEquals(List.of(SparkplugCodec.GOVERNED_DEFINITION, SparkplugCodec.BD_SEQ, SparkplugCodec.REBIRTH),
+                t.published("NBIRTH").get(0).names());
+        // The data that follows keeps reporting it as missing (W6: never dropped).
+        assertTrue(named(t.published("DDATA").get(0), "Running").getIsNull());
+    }
+
+    @Test
+    void missingMemberIsKeptInNdataWithoutADevice() throws Exception {
+        Recording t = new Recording();
+        new EdgeSession(t, verifier(null), () -> List.of(
+                new SampledMember("Rpm", MetricDataType.Double, 1535.0, 0L, null, null),
+                SampledMember.missing("Running", MetricDataType.Boolean, SampledMember.VALUE_ABSENT,
+                        0x80340000L, 1L, 2L)),
+                "g", "e", null).run(new LinkedBlockingQueue<>(), 1, 1);
+        Metric running = named(t.published("NDATA").get(0), "Running");
+        assertTrue(running.getIsNull());
+        assertEquals(SampledMember.VALUE_ABSENT,
+                running.getProperties().getPropertyValue(SparkplugCodec.MISSING_REASON).getValue());
+        assertEquals(0x80340000L,
+                ((Number) running.getProperties().getPropertyValue(SparkplugCodec.UA_STATUSCODE).getValue()).longValue());
+    }
+
+    @Test
+    void missingMemberTheDefinitionDoesNotDeclareIsStillDropped() throws Exception {
+        Recording t = new Recording();
+        new EdgeSession(t, verifier("site:line"), () -> List.of(
+                new SampledMember("Rpm", MetricDataType.Double, 1535.0, 0L, null, null),
+                SampledMember.missing("Ghost", null, SampledMember.READ_FAILED, null, null, null),
+                SampledMember.missing("Running", MetricDataType.String, SampledMember.TYPE_MISMATCH, 0L, null, null)),
+                "g", "e", null).run(new LinkedBlockingQueue<>(), 1, 1);
+        assertEquals(List.of("Rpm"), t.published("DBIRTH").get(0).names());
+    }
 }

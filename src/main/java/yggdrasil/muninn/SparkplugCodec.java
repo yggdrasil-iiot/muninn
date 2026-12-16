@@ -29,6 +29,12 @@ import org.eclipse.tahu.message.model.SparkplugBPayload.SparkplugBPayloadBuilder
  * {@link #QUALITY} (the Sparkplug 3.0 well-known property, a lossy projection, see
  * {@link #quality}), {@link #UA_STATUSCODE} (the raw 32-bit StatusCode, lossless) and
  * {@link #UA_SERVER_TIMESTAMP} (omitted when the server returned none).
+ *
+ * <p>Q-wire v1 ({@code docs/contracts/q-wire.md}): nothing is synthesised (W3). {@link #UA_STATUSCODE}
+ * appears only when a StatusCode was received, and {@link #QUALITY} only with it. An explicit
+ * missing reading (W1, W2, W4) is a metric with the member's declared name and datatype,
+ * {@code is_null = true}, no value, the property {@link #MISSING_REASON}, and whatever status and
+ * timestamps were received.
  */
 public final class SparkplugCodec {
 
@@ -49,6 +55,9 @@ public final class SparkplugCodec {
 
     /** OPC-UA server timestamp in epoch milliseconds (UInt64). */
     public static final String UA_SERVER_TIMESTAMP = "ua_server_timestamp";
+
+    /** Q-wire v1 missing reason (String); only on {@code is_null} metrics. */
+    public static final String MISSING_REASON = "missing_reason";
 
     static final int QUALITY_GOOD = 192;
     static final int QUALITY_BAD = 0;
@@ -136,6 +145,11 @@ public final class SparkplugCodec {
     private static SparkplugBPayload buildSamples(List<SampledMember> conformant, long seq) throws Exception {
         SparkplugBPayloadBuilder b = new SparkplugBPayloadBuilder().setTimestamp(new Date()).setSeq(seq);
         for (SampledMember s : conformant) {
+            if (s.type() == null) {
+                // W1: a missing metric needs its declared datatype; egress declares it first.
+                throw new IllegalArgumentException(s.name() + ": no declared datatype");
+            }
+            // A missing reading has no value, so Tahu marks the metric is_null (W1).
             b.addMetric(new MetricBuilder(s.name(), s.type(), s.value())
                     .timestamp(s.sourceTimestamp() != null ? new Date(s.sourceTimestamp()) : null)
                     .properties(sampleProperties(s))
@@ -145,12 +159,17 @@ public final class SparkplugCodec {
     }
 
     private static PropertySet sampleProperties(SampledMember s) throws Exception {
-        PropertySetBuilder p = new PropertySetBuilder()
-                .addProperty(QUALITY, new PropertyValue<>(PropertyDataType.Int32, quality(s.statusCode())))
-                .addProperty(UA_STATUSCODE, new PropertyValue<>(PropertyDataType.UInt32, s.statusCode()));
+        PropertySetBuilder p = new PropertySetBuilder();
+        if (s.statusCode() != null) {
+            p.addProperty(QUALITY, new PropertyValue<>(PropertyDataType.Int32, quality(s.statusCode())))
+                    .addProperty(UA_STATUSCODE, new PropertyValue<>(PropertyDataType.UInt32, s.statusCode()));
+        }
         if (s.serverTimestamp() != null) {
             p.addProperty(UA_SERVER_TIMESTAMP, new PropertyValue<>(PropertyDataType.UInt64,
                     BigInteger.valueOf(s.serverTimestamp())));
+        }
+        if (s.isMissing()) {
+            p.addProperty(MISSING_REASON, new PropertyValue<>(PropertyDataType.String, s.missingReason()));
         }
         return p.createPropertySet();
     }
