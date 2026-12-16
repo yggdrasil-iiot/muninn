@@ -1,0 +1,67 @@
+# Runs scripts/run-muninn-gate.sh (E03: signed input from Bifrost's B2 generator, M2-01..03, and the
+# spine and session cases) against a Bifrost checkout pinned to a full commit SHA. The broker runs in
+# Docker on the runner. reports/<run-id>/ (summary.json, versions.json) and the gate's work directory
+# are uploaded; private keys are made per run and deleted by the gate before it exits.
+name: gate
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      bifrost_ref:
+        description: Bifrost commit to check out (full 40-character SHA)
+        required: true
+        default: 4d80b35ee2646fcefead70683a2701385ad069a0
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: muninn gate (E03)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BIFROST_SHA: ${{ github.event.inputs.bifrost_ref || '4d80b35ee2646fcefead70683a2701385ad069a0' }}
+    steps:
+      - name: Bifrost ref is a full commit SHA
+        run: |
+          [[ "$BIFROST_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "bifrost_ref must be a full 40-character commit SHA, got '$BIFROST_SHA'"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          path: muninn
+
+      - uses: actions/checkout@v4
+        with:
+          repository: yggdrasil-iiot/bifrost
+          ref: ${{ env.BIFROST_SHA }}
+          path: bifrost
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+          cache: maven
+          cache-dependency-path: |
+            muninn/pom.xml
+            bifrost/**/pom.xml
+
+      - name: Run the gate
+        working-directory: muninn
+        env:
+          BIFROST_DIR: ../bifrost
+          RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          GATE_SKIP_TESTS: '1'
+        run: bash scripts/run-muninn-gate.sh
+
+      - name: Upload the gate report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: muninn-gate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            muninn/reports/
+            muninn/build/gate/out/
+            muninn/build/gate/*.log
+          if-no-files-found: warn

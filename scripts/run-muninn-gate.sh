@@ -6,12 +6,20 @@
 # egress-validates each sample, and publishes only conformant members as NDATA.
 #
 # This exercises separately-built artifacts with ZERO shared code:
-#   target/muninn.jar                          — feeder + observer (this repo)
-#   ../bifrost/sim/target/bifrost-sim.jar      — the embedded OPC-UA MixerType server + Line1/Mixer1
-#   ../bifrost/gates/target/bifrost-gates.jar  — bifrost's provenance ③ publisher (mint the pair)
-#   docker-compose.yml (hivemq-ce)             — the MQTT broker
+#   target/muninn.jar                                — feeder + observer (this repo)
+#   $BIFROST_DIR/sim/target/bifrost-sim.jar          — the embedded OPC-UA MixerType server + Line1/Mixer1
+#   $BIFROST_DIR/gates/target/bifrost-gates.jar      — bifrost's provenance and mapping publisher
+#   $BIFROST_DIR/scripts/make-b2-fixtures.sh         — bifrost's signed B2 test material (run as a black box)
+#   docker-compose.yml (hivemq-ce)                   — the MQTT broker
 #
-# Asserts:
+# BIFROST_DIR defaults to ../bifrost. With BIFROST_SHA set, that checkout must be at exactly that commit.
+#
+# Every case prints one '[GATE] PASS|FAIL|BLOCKED <case>' line. A missing prerequisite is BLOCKED (exit 3),
+# a failed check is FAIL (exit 1); either stops the gate, and the cases it did not reach are reported
+# BLOCKED. reports/<run-id>/summary.json holds caseId, result, expected and actual result, input hashes,
+# skip reason and duration per case; reports/<run-id>/versions.json the commits and images used.
+#
+# Unsigned spine cases (inputs allowed by name, so they do not depend on Muninn's default):
 #   HAPPY  : NBIRTH bytes are byte-IDENTICAL to the published registry recipe-setpoints.yaml
 #            (the spine assertion), and all 4 conformant members (Rpm/Temp/Running/Secret) reach NDATA.
 #            Each carries Quality 192, ua_statuscode 0, its source timestamp and its server timestamp.
@@ -21,23 +29,29 @@
 #            src/test/resources/bifrost-mappings, Bifrost's own synthetic plant) keeps the NBIRTH
 #            byte-identical and moves the members to DDATA on device synthetic-site:record-line-a.
 #   HIER-TAMPER: one changed byte in a COPY of that release's hierarchy file -> REFUSE (exit 1).
-#   ATTESTED: a recipe Bifrost published signed and a hierarchy release with Bifrost's approval and head
-#            attestations (keys and policy made under build/gate, nothing signed is committed) -> feed
-#            under --require-attestation births, and logs both attestations.
-#   UNSIGNED-REFUSED: the unsigned recipe under --require-attestation -> REFUSE (exit 1).
-#   DEFAULT-REFUSED: the unsigned recipe with no attestation flag at all -> REFUSE (exit 1).
-#   ALLOW-RECIPE: --require-attestation --allow-unsigned-recipe -> the unsigned recipe passes with the
-#            signed hierarchy, and is still refused with the unsigned one (exit 1): the two flags are
-#            separate.
-#   ALLOW-HIERARCHY: a signed recipe with the unsigned hierarchy is refused with no flag and passes with
-#            --allow-unsigned-hierarchy; the unsigned recipe is still refused under that flag (M2-01).
-#   FLOOR  : --hierarchy-floor records head version 1, then 2 after a renewal; a later start with the version-1
-#            head attestation is refused as a rollback and leaves the floor file as it was; without a floor
-#            file the same head passes (M2-02).
-#   REVOKED: the recipe publisher's publish grant removed from the policy -> the next start is refused
-#            (exit 1) and the published files are unchanged.
-#   Every other case names --allow-unsigned-recipe and --allow-unsigned-hierarchy, so it does not
-#   depend on Muninn's default for unsigned input.
+#
+# Signed input (E03: B2-01 Muninn start, M2-01..03). The signed material comes from Bifrost's own
+# scripts/make-b2-fixtures.sh: its trust anchor, policy, publisher b2-publisher and its signed recipe
+# mix-recipe@1.0.0 with the tamper and revoked variants. That recipe is a setpoint spec, not the UDT
+# Muninn births, so the gate adds to a copy of that registry, with Bifrost's own CLI: the UDT
+# Line1-Mixer@1.0.0 signed by b2-publisher, and a hierarchy release signed by a proposer and an approver
+# (two keys made per run). Keys stay under build/gate and are deleted on exit; nothing signed is committed.
+#   B2-01/bifrost-recipe   : Muninn verifies Bifrost's positive publication unchanged (publisher b2-publisher).
+#                            The broker URL is a closed port, so the setpoint spec is never birthed.
+#   B2-01/start            : default settings (no trust flag), signed UDT + signed hierarchy -> NBIRTH
+#                            byte-identical, DDATA on the device, publisher b2-publisher.
+#   B2-01/nc-*             : Bifrost's tamper-body, tamper-manifest, tamper-attestation and revoked
+#                            variants are refused for their own reason (negative controls).
+#   M2-01/*                : unsigned recipe and unsigned hierarchy each refused by default; each allow flag
+#                            lifts only its own input and does not accept a bad signature on it.
+#   M2-02/*                : head N-1 then N trusted with a persisted --hierarchy-floor; after a restart
+#                            N-1 and another head body with version N are refused and the floor file is
+#                            unchanged; without a floor both pass (separate runs).
+#   M2-03/*                : refused starts (grant removed, rolled-back head) publish nothing; with grant
+#                            and head restored a new session births the verified bytes and sends data.
+#   Refusals check the refusal reason and that the observer, live before and after, saw 0 messages.
+#
+# Session cases:
 #   SESSION: feed --session with --max-cycles: NBIRTH seq 0 bdSeq 0 (byte-identical), NDATA seq
 #            1..N, then NDEATH bdSeq 0 and exit 0.
 #   REBIRTH: an NCMD Node Control/Rebirth -> a second NBIRTH seq 0 with the same bdSeq, data seq
@@ -46,13 +60,12 @@
 #            exit 1, no second NBIRTH.
 #   REBIRTH-REVOKED: the grant removed under a live signed session -> the rebirth is refused, NDEATH,
 #            exit 1, no second NBIRTH.
-#   RESTORED: the grant put back -> a new signed session births and sends NDATA seq 1..3 (M2-03).
 #   WILL   : the session process is killed -> the broker delivers its Will NDEATH bdSeq 0.
 #   HOST   : --primary-host -> no birth until STATE online; an older offline is ignored; offline ->
 #            NDEATH; online again -> NBIRTH with bdSeq 1.
 #   BROKER-LOSS: the broker stops while a session waits for its host -> the session ends, exit 2.
 #
-# Run from anywhere (needs Docker Desktop running + host port 1883 free):
+# Run from anywhere (needs Docker, Java 17, Maven, Python 3, git, host port 1883 free):
 #   bash scripts/run-muninn-gate.sh
 #   # expect: [GATE] PASS run-muninn-gate.sh ... exit 0
 set -euo pipefail
@@ -61,94 +74,272 @@ cd "$(dirname "$0")/.."
 # cygpath exists only under Git Bash / Cygwin. Elsewhere a POSIX path is already what the JVM
 # wants, so shim it to identity (drop the -m, keep the last argument) rather than making every
 # call site conditional. Without this this gate only runs on Windows.
-command -v cygpath >/dev/null 2>&1 || cygpath() { printf '%s
-' "${@: -1}"; }
+command -v cygpath >/dev/null 2>&1 || cygpath() { printf '%s\n' "${@: -1}"; }
 
 WORK="build/gate"
 SIM_LOG="$WORK/sim.log"
 OBS_LOG="$WORK/observe.log"
 
+BIFROST_DIR="${BIFROST_DIR:-../bifrost}"
+BIFROST_SHA="${BIFROST_SHA:-}"
+[ -d "$BIFROST_DIR" ] && BIFROST_DIR="$(cd "$BIFROST_DIR" && pwd)"
 MUNINN_JAR="target/muninn.jar"
-SIM_JAR="../bifrost/sim/target/bifrost-sim.jar"
-GATES_JAR="../bifrost/gates/target/bifrost-gates.jar"
-HIER_BUNDLE="../bifrost/core/src/test/resources/mapping-fixtures/equipment-hierarchy"
+SIM_JAR="$BIFROST_DIR/sim/target/bifrost-sim.jar"
+GATES_JAR="$BIFROST_DIR/gates/target/bifrost-gates.jar"
+HIER_BUNDLE="$BIFROST_DIR/core/src/test/resources/mapping-fixtures/equipment-hierarchy"
+B2_SCRIPT="$BIFROST_DIR/scripts/make-b2-fixtures.sh"
+# Relative to BIFROST_DIR: the generator resolves its output against its own checkout.
+B2_OUT_REL="build/b2-muninn-gate"
 
 ENDPOINT="opc.tcp://localhost:48400"
 NS_URI="urn:bifrost:opcua:sim"
 INSTANCE="Line1/Mixer1"
 MQTT_URL="tcp://localhost:1883"
-GROUP="Bifrost:Line1"
+CLOSED_MQTT_URL="tcp://127.0.0.1:9"
+# A group of this run only: the 0-message checks count every message under spBv1.0/<group>/#, so another
+# publisher on the same broker must not share it.
+GROUP="${GATE_GROUP:-Bifrost:Line1-gate-$$}"
 EDGE="recipe-edge"
 REF="Line1-Mixer"
 VERSION="1.0.0"
+B2_REF="mix-recipe"
+STREAM="hierarchy-line"
+DEVICE="synthetic-site:record-line-a"
 # The unsigned inputs below are allowed by name, whatever Muninn's default is.
 UNSIGNED=(--allow-unsigned-recipe --allow-unsigned-hierarchy)
 
+RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
+REPORT_DIR="reports/$RUN_ID"
+CASES_TSV="$WORK/cases.tsv"
+
+# Every case this gate runs, in order. A case the gate does not reach is reported BLOCKED.
+ALL_CASES=(
+  PRE-TOOLS PRE-BIFROST PRE-BUILD PRE-BROKER PRE-SIM PRE-B2 PRE-SIGNED-REGISTRY
+  HAPPY DROP TAMPER LOCATION HIER-TAMPER
+  B2-01/bifrost-recipe
+  B2-01/nc-tamper-body B2-01/nc-tamper-manifest B2-01/nc-tamper-attestation B2-01/nc-revoked
+  B2-01/start
+  M2-01/recipe-unsigned-default M2-01/hierarchy-unsigned-default M2-01/recipe-unsigned-require-attestation
+  M2-01/allow-recipe-keeps-hierarchy M2-01/allow-hierarchy-keeps-recipe
+  M2-01/allow-recipe-keeps-signature M2-01/allow-hierarchy-keeps-signature
+  M2-01/allow-recipe-control M2-01/allow-hierarchy-control
+  M2-02/trust-head-n-1 M2-02/trust-head-n
+  M2-02/floor-refuses-n-1 M2-02/floor-refuses-other-body-n M2-02/floor-accepts-n
+  M2-02/no-floor-n-1 M2-02/no-floor-other-body-n
+  SESSION REBIRTH REBIRTH-TAMPER REBIRTH-REVOKED
+  M2-03/refused-revoked-start M2-03/refused-rollback-start M2-03/restored-session
+  WILL HOST BROKER-LOSS
+)
+
+PY=""
+for c in python3 python; do "$c" -c "import sys" >/dev/null 2>&1 && { PY="$c"; break; }; done
+
+# ---------------------------------------------------------------------------
+# Case bookkeeping. case_start names the running case; pass/fail/blocked close it.
+CASE=""
+CASE_EXPECTED=""
+CASE_INPUTS=""
+CASE_T0=0
+REPORT_WRITTEN=0
+
+now_ms() { date +%s%3N; }
+clean() { printf '%s' "$*" | tr '\t\r\n' '   ' | cut -c1-600; }
+
+case_start() {  # $1=case id  $2=expected result
+  CASE="$1"; CASE_EXPECTED="$2"; CASE_INPUTS=""; CASE_T0="$(now_ms)"
+  echo "[GATE] ===== $CASE: $CASE_EXPECTED ====="
+}
+
+sha_of() {  # sha256 of a file, or of a directory's sorted 'sha256  path' listing
+  if [ -d "$1" ]; then
+    (cd "$1" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do sha256sum "$f"; done) | sha256sum | cut -c1-64
+  else
+    sha256sum "$1" | cut -c1-64
+  fi
+}
+
+case_inputs() {  # files or directories this case reads; hashed now
+  local p
+  for p in "$@"; do CASE_INPUTS="${CASE_INPUTS:+$CASE_INPUTS;}${p}=$(sha_of "$p")"; done
+}
+
+record() {  # $1=result  $2=actual  $3=skip reason
+  [ -n "$CASE" ] || return 0
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$CASE" "$1" "$(clean "$CASE_EXPECTED")" "$(clean "$2")" \
+    "$CASE_INPUTS" "$(clean "$3")" "$(( $(now_ms) - CASE_T0 ))" >>"$CASES_TSV"
+  echo "[GATE] $1 $CASE: $2${3:+$3}"
+  CASE=""
+}
+
+pass() { record PASS "$*" ""; }
+
 fail() {
-  echo "[GATE] FAIL: $*"
+  local c="$CASE"
+  record FAIL "$*" ""
+  echo "[GATE] FAIL: ${c:+$c: }$*"
   echo "--- sim log tail ---";     tail -60 "$SIM_LOG" 2>/dev/null || true
   echo "--- observe log tail ---"; tail -60 "$OBS_LOG" 2>/dev/null || true
+  write_report "stopped by FAIL in $c"
   exit 1
 }
 
-kill_by_mainclass() {  # $1=substring of the jps -lm main-class/jar line
-  { jps -lm 2>/dev/null | grep -i "$1" || true; } | awk '{print $1}' | while read -r p; do
-    taskkill //F //T //PID "$p" >/dev/null 2>&1 || true
+blocked() {
+  local c="$CASE"
+  record BLOCKED "" "$*"
+  write_report "stopped by BLOCKED in $c"
+  exit 3
+}
+
+write_versions() {
+  mkdir -p "$REPORT_DIR"
+  local hivemq_image="" hivemq_id=""
+  hivemq_image="$(docker inspect muninn-hivemq-ce --format '{{.Config.Image}}' 2>/dev/null || true)"
+  hivemq_id="$(docker inspect muninn-hivemq-ce --format '{{.Image}}' 2>/dev/null || true)"
+  "$PY" - "$REPORT_DIR/versions.json" "$RUN_ID" \
+    "$(git rev-parse HEAD 2>/dev/null || echo unknown)" "$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')" \
+    "$(git -C "$BIFROST_DIR" rev-parse HEAD 2>/dev/null || echo unknown)" \
+    "$(git -C "$BIFROST_DIR" status --porcelain 2>/dev/null | wc -l | tr -d ' ')" "$BIFROST_SHA" \
+    "${B2_COMMIT:-}" "$hivemq_image" "$hivemq_id" \
+    "$(java -version 2>&1 | head -1 | tr -d '\r')" \
+    "$( [ -f "$MUNINN_JAR" ] && sha_of "$MUNINN_JAR" || true)" \
+    "$( [ -f "$SIM_JAR" ] && sha_of "$SIM_JAR" || true)" \
+    "$( [ -f "$GATES_JAR" ] && sha_of "$GATES_JAR" || true)" <<'PY'
+import json, sys
+(out, run, mc, md, bc, bd, bexp, b2c, img, imgid, java, mjar, sjar, gjar) = sys.argv[1:]
+json.dump({"runId": run,
+           "muninn": {"commit": mc, "dirtyFiles": int(md), "jarSha256": mjar or None},
+           "bifrost": {"commit": bc, "dirtyFiles": int(bd) if bd.isdigit() else None,
+                       "expectedCommit": bexp or None, "b2SummaryCommit": b2c or None,
+                       "simJarSha256": sjar or None, "gatesJarSha256": gjar or None},
+           "hivemq": {"image": img or None, "imageId": imgid or None},
+           "java": java}, open(out, "w", encoding="utf-8"), indent=2)
+PY
+}
+
+write_report() {  # $1=why the remaining cases were not reached ("" when the gate finished)
+  [ "$REPORT_WRITTEN" = 0 ] || return 0
+  REPORT_WRITTEN=1
+  [ -n "$PY" ] || { echo "[GATE] no python: reports/$RUN_ID not written"; return 0; }
+  mkdir -p "$REPORT_DIR"
+  touch "$CASES_TSV"
+  write_versions || true
+  "$PY" - "$CASES_TSV" "$REPORT_DIR/summary.json" "$RUN_ID" "$1" "${ALL_CASES[@]}" <<'PY'
+import json, sys
+tsv, out, run, why = sys.argv[1:5]
+order = sys.argv[5:]
+seen = {}
+for line in open(tsv, encoding="utf-8"):
+    cid, res, exp, act, inputs, skip, dur = line.rstrip("\n").split("\t")
+    seen[cid] = {"caseId": cid, "result": res, "expected": exp, "actual": act or None,
+                 "inputSha256": dict(i.split("=", 1) for i in inputs.split(";") if i),
+                 "skipReason": skip or None, "durationMs": int(dur)}
+cases = []
+for cid in order + [c for c in seen if c not in order]:
+    cases.append(seen.get(cid) or {"caseId": cid, "result": "BLOCKED", "expected": None, "actual": None,
+                                   "inputSha256": {}, "skipReason": "not reached: " + (why or "unknown"),
+                                   "durationMs": 0})
+counts = {r: sum(1 for c in cases if c["result"] == r) for r in ("PASS", "FAIL", "BLOCKED")}
+json.dump({"gate": "run-muninn-gate.sh", "runId": run, "counts": counts,
+           "result": "PASS" if counts["PASS"] == len(cases) else ("FAIL" if counts["FAIL"] else "BLOCKED"),
+           "cases": cases}, open(out, "w", encoding="utf-8"), indent=2)
+print("[GATE] report %s: %d PASS, %d FAIL, %d BLOCKED" % (out, counts["PASS"], counts["FAIL"], counts["BLOCKED"]))
+PY
+}
+
+# ---------------------------------------------------------------------------
+kill_pid() {
+  if command -v taskkill >/dev/null 2>&1; then
+    taskkill //F //T //PID "$1" >/dev/null 2>&1 || true
+  else
+    kill -9 "$1" >/dev/null 2>&1 || true
+  fi
+}
+
+kill_by_mainclass() {  # $1=substring of the jps -lm line: this run's jar path, so other checkouts' JVMs are left alone
+  [ -n "$1" ] || return 0
+  { jps -lm 2>/dev/null | grep -iF -- "$1" || true; } | awk '{print $1}' | while read -r p; do
+    kill_pid "$p"
   done
 }
 
 SIM_PID=""
 OBS_PID=""
 COMPOSE_WIN=""
+MUNINN_JAR_WIN=""
+SIM_JAR_WIN=""
 cleanup() {
-  [ -n "$SIM_PID" ] && taskkill //F //T //PID "$SIM_PID" >/dev/null 2>&1 || true
-  [ -n "$OBS_PID" ] && taskkill //F //T //PID "$OBS_PID" >/dev/null 2>&1 || true
+  local rc=$?
+  [ -n "$SIM_PID" ] && kill_pid "$SIM_PID"
+  [ -n "$OBS_PID" ] && kill_pid "$OBS_PID"
   # `$!` from an MSYS-backgrounded native `java -jar` does not reliably match the real Win32 PID
   # (a known MSYS fork/exec quirk); jps -lm on a `-jar` launch reports the JAR PATH, not the main
-  # class, so match on the jar filename instead — the taskkills above are best-effort only.
-  kill_by_mainclass "bifrost-sim.jar" || true
-  kill_by_mainclass "muninn.jar" || true
+  # class, so match on the jar filename instead — the kills above are best-effort only.
+  kill_by_mainclass "$SIM_JAR_WIN" || true
+  kill_by_mainclass "$MUNINN_JAR_WIN" || true
   [ -n "$COMPOSE_WIN" ] && docker compose -f "$COMPOSE_WIN" stop hivemq-ce >/dev/null 2>&1 || true
+  # Private keys live only for this run.
+  rm -rf "$WORK/keys" "$WORK/b2/.keys" "$BIFROST_DIR/$B2_OUT_REL" 2>/dev/null || true
+  if [ "$REPORT_WRITTEN" = 0 ]; then
+    [ -n "$CASE" ] && record FAIL "gate exited with status $rc inside the case" ""
+    write_report "gate exited with status $rc"
+  fi
 }
 trap cleanup EXIT
 
 # ---------------------------------------------------------------------------
-echo "[GATE] step 0: preflight + build"
-command -v docker >/dev/null 2>&1 || { echo "[GATE] FAIL: docker not found on PATH — Docker Desktop required for the MQTT broker"; exit 1; }
+# Fresh workdir FIRST so sim.log/registry/srcrepo/out/cases all have a home.
+rm -rf "$WORK"
+mkdir -p "$WORK/registry" "$WORK/srcrepo" "$WORK/out"
+: >"$CASES_TSV"
 
-mvn -q package
-[ -f "$MUNINN_JAR" ] || fail "$MUNINN_JAR missing after build"
+case_start PRE-TOOLS "docker, java, jps, mvn, python 3, git, sha256sum on PATH"
+for t in docker java jps mvn git sha256sum; do
+  command -v "$t" >/dev/null 2>&1 || blocked "$t not found on PATH"
+done
+[ -n "$PY" ] || blocked "python not found on PATH"
+pass "all tools found"
 
-if [ ! -f "$SIM_JAR" ] || [ ! -f "$GATES_JAR" ]; then
-  ( cd ../bifrost && mvn -q -pl core,sim,gates install )
+case_start PRE-BIFROST "a Bifrost checkout at BIFROST_DIR${BIFROST_SHA:+ at commit $BIFROST_SHA}"
+[ -e "$BIFROST_DIR/.git" ] || blocked "no Bifrost checkout at $BIFROST_DIR"
+[ -f "$B2_SCRIPT" ] || blocked "scripts/make-b2-fixtures.sh missing in BIFROST_DIR (Bifrost before #74?)"
+BIFROST_HEAD="$(git -C "$BIFROST_DIR" rev-parse HEAD)"
+if [ -n "$BIFROST_SHA" ] && [ "$BIFROST_HEAD" != "$BIFROST_SHA" ]; then
+  blocked "Bifrost checkout is at $BIFROST_HEAD, expected $BIFROST_SHA"
 fi
-[ -f "$SIM_JAR" ]   || fail "$SIM_JAR missing after build"
-[ -f "$GATES_JAR" ] || fail "$GATES_JAR missing after build"
+pass "Bifrost at $BIFROST_HEAD"
 
-# Mop up orphans + any foreign broker holding host :1883 BEFORE starting anything new.
-kill_by_mainclass "bifrost-sim.jar" || true
-kill_by_mainclass "muninn.jar" || true
-docker rm -f bifrost-hivemq-ce muninn-hivemq-ce >/dev/null 2>&1 || true
+case_start PRE-BUILD "target/muninn.jar, bifrost-sim.jar and bifrost-gates.jar built"
+mvn -q package ${GATE_SKIP_TESTS:+-DskipTests} || blocked "muninn build failed"
+[ -f "$MUNINN_JAR" ] || blocked "$MUNINN_JAR missing after build"
+if [ ! -f "$SIM_JAR" ] || [ ! -f "$GATES_JAR" ]; then
+  ( cd "$BIFROST_DIR" && mvn -q -pl core,sim,gates -am package -DskipTests ) || blocked "bifrost build failed"
+fi
+[ -f "$SIM_JAR" ]   || blocked "$SIM_JAR missing after build"
+[ -f "$GATES_JAR" ] || blocked "$GATES_JAR missing after build"
+CASE_INPUTS="muninn.jar=$(sha_of "$MUNINN_JAR");bifrost-sim.jar=$(sha_of "$SIM_JAR");bifrost-gates.jar=$(sha_of "$GATES_JAR")"
+pass "jars present"
 
 MUNINN_JAR_WIN="$(cygpath -m "$(pwd)/$MUNINN_JAR")"
-SIM_JAR_WIN="$(cygpath -m "$(pwd)/$SIM_JAR")"
-GATES_JAR_WIN="$(cygpath -m "$(pwd)/$GATES_JAR")"
+SIM_JAR_WIN="$(cygpath -m "$SIM_JAR")"
+# Mop up this checkout's orphans + any earlier broker of this gate BEFORE starting anything new.
+kill_by_mainclass "$SIM_JAR_WIN" || true
+kill_by_mainclass "$MUNINN_JAR_WIN" || true
+docker rm -f bifrost-hivemq-ce muninn-hivemq-ce >/dev/null 2>&1 || true
+
+GATES_JAR_WIN="$(cygpath -m "$GATES_JAR")"
 COMPOSE_WIN="$(cygpath -m "$(pwd)/docker-compose.yml")"
 echo "[GATE] muninn=$MUNINN_JAR_WIN"
 echo "[GATE] sim=$SIM_JAR_WIN"
 echo "[GATE] gates=$GATES_JAR_WIN"
-
-# Fresh workdir FIRST so sim.log/registry/srcrepo/out all have a home.
-rm -rf "$WORK"
-mkdir -p "$WORK/registry" "$WORK/srcrepo" "$WORK/out"
+gates() { java -jar "$GATES_JAR_WIN" "$@"; }
 
 REGISTRY_WIN="$(cygpath -m "$(pwd)/$WORK/registry")"
 SRCREPO_WIN="$(cygpath -m "$(pwd)/$WORK/srcrepo")"
 REGISTRY_TAMPERED_WIN="$(cygpath -m "$(pwd)/$WORK/registry-tampered")"
 
 # ---------------------------------------------------------------------------
-echo "[GATE] step 1: start HiveMQ CE (broker) + wait for :1883"
-docker compose -f "$COMPOSE_WIN" up -d hivemq-ce >/dev/null 2>&1 || fail "failed to start hivemq-ce"
+case_start PRE-BROKER "HiveMQ CE accepts connections on :1883"
+docker compose -f "$COMPOSE_WIN" up -d hivemq-ce >/dev/null 2>&1 || blocked "failed to start hivemq-ce"
 ok=0
 for i in $(seq 1 30); do
   bash -c "echo > /dev/tcp/localhost/1883" >/dev/null 2>&1 && { ok=1; break; }
@@ -156,12 +347,12 @@ for i in $(seq 1 30); do
 done
 if [ "$ok" != "1" ]; then
   docker compose -f "$COMPOSE_WIN" logs --tail 40 hivemq-ce 2>/dev/null || true
-  fail "HiveMQ CE did not open :1883"
+  blocked "HiveMQ CE did not open :1883"
 fi
-echo "[GATE] HiveMQ CE up on :1883"
+pass "HiveMQ CE up on :1883"
 
 # ---------------------------------------------------------------------------
-echo "[GATE] step 2: start the embedded OPC-UA sim + wait for 'OPC-UA sim listening'"
+case_start PRE-SIM "the embedded OPC-UA sim logs 'OPC-UA sim listening'"
 : > "$SIM_LOG"
 java -jar "$SIM_JAR_WIN" > "$SIM_LOG" 2>&1 &
 SIM_PID=$!
@@ -170,29 +361,110 @@ for i in $(seq 1 30); do
   grep -q "OPC-UA sim listening" "$SIM_LOG" 2>/dev/null && { ok=1; break; }
   sleep 1
 done
-[ "$ok" = "1" ] || fail "OPC-UA sim did not start (pid $SIM_PID)"
-echo "[GATE] OPC-UA sim listening (pid $SIM_PID)"
+[ "$ok" = "1" ] || blocked "OPC-UA sim did not start (pid $SIM_PID)"
+pass "OPC-UA sim listening"
 
 # ---------------------------------------------------------------------------
-echo "[GATE] step 3: mint the provenance pair (bifrost provenance publish)"
+# Bifrost's own B2 generator, as a black box. KEEP_KEYS=1 keeps b2-publisher's private key for the UDT
+# publication below; the generator's copy is removed at once and the gate's copy on exit.
+case_start PRE-B2 "Bifrost make-b2-fixtures.sh prints [B2] PASS; SHA256SUMS hold; b2-summary names this Bifrost commit"
+B2="$WORK/b2"
+rm -rf "$BIFROST_DIR/$B2_OUT_REL"
+( cd "$BIFROST_DIR" && KEEP_KEYS=1 bash scripts/make-b2-fixtures.sh "$B2_OUT_REL" ) >"$WORK/out/b2.log" 2>&1 \
+  || { cat "$WORK/out/b2.log"; blocked "make-b2-fixtures.sh failed"; }
+grep -q "^\[B2\] PASS make-b2-fixtures.sh" "$WORK/out/b2.log" || blocked "make-b2-fixtures.sh printed no [B2] PASS"
+cp -R "$BIFROST_DIR/$B2_OUT_REL" "$B2"
+rm -rf "$BIFROST_DIR/$B2_OUT_REL" "$B2/.src" "$B2/.scratch"
+( cd "$B2" && sha256sum -c --quiet SHA256SUMS ) || blocked "B2 files do not match their SHA256SUMS"
+B2_COMMIT="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["bifrostCommit"])' "$B2/b2-summary.json")"
+B2_PUBLISHER="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["principals"]["publisher"])' "$B2/b2-summary.json")"
+[ "$B2_COMMIT" = "$BIFROST_HEAD" ] || blocked "b2-summary.json names Bifrost $B2_COMMIT, the checkout is $BIFROST_HEAD"
+[ -f "$B2/.keys/$B2_PUBLISHER.key" ] || blocked "no private key for $B2_PUBLISHER (KEEP_KEYS not honoured)"
+B2_KEYS_WIN="$(cygpath -m "$(pwd)/$B2/.keys")"
+case_inputs "$B2/SHA256SUMS" "$B2/b2-summary.json"
+pass "B2 material from Bifrost $B2_COMMIT, publisher $B2_PUBLISHER, $(wc -l <"$B2/SHA256SUMS" | tr -d ' ') files verified"
+B2_POS="$B2/positive/registry"
+
+# ---------------------------------------------------------------------------
+echo "[GATE] seed the source repository both publications read"
 cp scripts/fixtures/Line1-Mixer-1.0.0.json "$WORK/srcrepo/"
 git -C "$SRCREPO_WIN" init -q
+git -C "$SRCREPO_WIN" config core.autocrlf false
 git -C "$SRCREPO_WIN" config user.email gate@local
 git -C "$SRCREPO_WIN" config user.name gate
 git -C "$SRCREPO_WIN" add Line1-Mixer-1.0.0.json
 git -C "$SRCREPO_WIN" commit -qm seed
 
+# ---------------------------------------------------------------------------
+# The signed registry: a copy of Bifrost's B2 positive registry (trust anchor, policy, signed mix-recipe)
+# plus the Muninn UDT signed by b2-publisher and a hierarchy release signed by proposer and approver.
+# OREG is the same registry with release 1.0.1 instead of 1.0.0, renewed to head version 2: a validly
+# signed head version 2 whose head bytes differ from the one SREG reaches.
+case_start PRE-SIGNED-REGISTRY "UDT signed by the B2 publisher and a two-key hierarchy release, published by Bifrost's CLI"
+KEYS="$WORK/keys"
+SREG="$WORK/registry-signed"
+OREG="$WORK/registry-other"
+mkdir -p "$KEYS"
+KEYS_WIN="$(cygpath -m "$(pwd)/$KEYS")"
+SREG_WIN="$(cygpath -m "$(pwd)/$SREG")"
+OREG_WIN="$(cygpath -m "$(pwd)/$OREG")"
+cp -R "$B2_POS" "$SREG"
+AK="$SREG/identity/authorized-keys.jsonl"
+# The bundle's submission names 'proposer'; the approver must be another principal.
+for who in proposer approver; do
+  gates identity keygen "$who" --out "$KEYS_WIN" 2>/dev/null | head -1 >>"$AK"
+done
+[ "$(grep -c '"principal"' "$AK")" = "4" ] || blocked "expected four registered keys (two from B2, two added)"
+POLICY="$SREG/identity/activation-policy.json"
+"$PY" - "$POLICY" "$B2_PUBLISHER" "$REF" "$STREAM" <<'PY' || blocked "could not extend the B2 policy"
+import json, sys
+p, pub, ref, stream = sys.argv[1:]
+d = json.load(open(p, encoding="utf-8"))
+d["rules"] += [
+  {"id": "gate-publish-udt", "principal": pub, "action": "publish", "target": "recipe-publication",
+   "kind": "recipe-setpoints", "ref": ref},
+  {"id": "gate-publish-hierarchy", "principal": "proposer", "action": "publish", "target": "mapping-publication",
+   "kind": "mapping-release", "ref": stream},
+  {"id": "gate-approve-hierarchy", "principal": "approver", "action": "approve", "target": "mapping-publication",
+   "kind": "mapping-release", "ref": stream}]
+open(p, "w", encoding="utf-8", newline="\n").write(json.dumps(d, indent=1) + "\n")
+PY
+gates provenance publish "$SREG_WIN" "$SRCREPO_WIN" Line1-Mixer-1.0.0.json "$REF" "$VERSION" \
+  --by "$B2_PUBLISHER" --by-key "$B2_KEYS_WIN/$B2_PUBLISHER.key" >"$WORK/out/udt-publish.log" 2>&1 \
+  || { cat "$WORK/out/udt-publish.log"; blocked "signed publish of $REF@$VERSION by $B2_PUBLISHER failed"; }
+[ -f "$SREG/recipe/$REF/$VERSION/manifest.dsse.json" ] || blocked "no manifest.dsse.json after the signed publish"
+cmp -s "$SREG/recipe/$B2_REF/$VERSION/recipe-setpoints.yaml" "$B2_POS/recipe/$B2_REF/$VERSION/recipe-setpoints.yaml" \
+  || blocked "the B2 recipe changed in the copy"
+cp -R "$SREG" "$OREG"
+cp -R "$HIER_BUNDLE" "$WORK/hier-bundle"
+HIER_BUNDLE_WIN="$(cygpath -m "$(pwd)/$WORK/hier-bundle")"
+SIGNERS=(--by proposer --by-key "$KEYS_WIN/proposer.key" --approved-by approver --approved-by-key "$KEYS_WIN/approver.key")
+for r in "$SREG_WIN 1.0.0" "$OREG_WIN 1.0.1"; do
+  set -- $r
+  gates mapping approve "$1" "$HIER_BUNDLE_WIN" approval-1 "${SIGNERS[@]}" >/dev/null || blocked "mapping approve in $1 failed"
+  gates mapping publish "$1" "$HIER_BUNDLE_WIN" release "$2" --approval approval-1 "${SIGNERS[@]}" >/dev/null \
+    || blocked "mapping publish release $2 in $1 failed"
+done
+HEAD_ATT="$SREG/mappings/head-attestations/$STREAM.dsse.json"
+[ -f "$HEAD_ATT" ] || blocked "no head attestation after the signed mapping publish"
+gates mapping sign-head "$OREG_WIN" "$STREAM" "${SIGNERS[@]}" >/dev/null || blocked "mapping sign-head in the other registry failed"
+cmp -s "$SREG/mappings/heads/$STREAM.json" "$OREG/mappings/heads/$STREAM.json" \
+  && blocked "the two registries hold the same head bytes"
+case_inputs "$B2_POS" "$SREG/recipe/$REF/$VERSION" "$SREG/mappings/heads/$STREAM.json" "$OREG/mappings/heads/$STREAM.json"
+pass "UDT $REF@$VERSION signed by $B2_PUBLISHER; release 1.0.0 at head v1; other registry: release 1.0.1 at head v2"
+CANON="$WORK/registry/recipe/$REF/$VERSION/recipe-setpoints.yaml"
+SCANON="$SREG/recipe/$REF/$VERSION/recipe-setpoints.yaml"
+
+# ---------------------------------------------------------------------------
+case_start HAPPY "unsigned provenance pair minted; NBIRTH byte-identical, all 4 members reach NDATA"
 set +e
-java -jar "$GATES_JAR_WIN" provenance publish "$REGISTRY_WIN" "$SRCREPO_WIN" Line1-Mixer-1.0.0.json "$REF" "$VERSION"
+gates provenance publish "$REGISTRY_WIN" "$SRCREPO_WIN" Line1-Mixer-1.0.0.json "$REF" "$VERSION"
 code=$?
 set -e
 [ "$code" -eq 0 ] || fail "provenance publish returned $code — expected 0"
-CANON="$WORK/registry/recipe/$REF/$VERSION/recipe-setpoints.yaml"
 [ -f "$CANON" ] || fail "provenance publish did not write $CANON"
 [ -f "$WORK/registry/recipe/$REF/$VERSION/manifest.json" ] || fail "provenance publish did not write manifest.json"
-echo "[GATE] provenance pair minted at recipe/$REF/$VERSION/"
 
-# ---------------------------------------------------------------------------
 # Poll two capture files until non-empty (an MSYS-safe substitute for `wait $OBS_PID` on a
 # backgrounded native JVM whose $! may not be the real Win32 PID).
 poll_ndata() {  # $1=ndata file  $2=birth file  $3=label
@@ -213,8 +485,6 @@ wait_observer_ready() {  # waits for '[OBSERVE] subscribed' in $OBS_LOG
   return 1
 }
 
-# ---------------------------------------------------------------------------
-echo "[GATE] ===== HAPPY: byte-exact NBIRTH + all 4 members reach NDATA ====="
 BIRTH_WIN="$(cygpath -m "$(pwd)/$WORK/out/birth.bin")"
 NDATA_WIN="$(cygpath -m "$(pwd)/$WORK/out/ndata.txt")"
 : > "$OBS_LOG"
@@ -232,6 +502,7 @@ set -e
 
 poll_ndata "$WORK/out/ndata.txt" "$WORK/out/birth.bin" happy || fail "happy: observer never captured birth+ndata"
 OBS_PID=""
+case_inputs "$WORK/registry/recipe/$REF/$VERSION"
 
 cmp -s "$WORK/out/birth.bin" "$CANON" \
   || fail "NBIRTH bytes NOT byte-identical to published recipe-setpoints.yaml (spine assertion)"
@@ -244,10 +515,10 @@ for mem in Rpm Temp Running Secret; do
   grep -Eq "^\[OBSERVE\] sample $mem quality=192 ua_statuscode=0x00000000 ts=[0-9]+ server=[0-9]+"$'\r'"?$" "$OBS_LOG" \
     || fail "happy: $mem does not carry Quality, ua_statuscode, source and server timestamps"
 done
-echo "[GATE] HAPPY OK: NBIRTH byte-identical; NDATA carried Rpm/Temp/Running/Secret"
+pass "NBIRTH byte-identical; NDATA carried Rpm/Temp/Running/Secret with Quality, status and timestamps"
 
 # ---------------------------------------------------------------------------
-echo "[GATE] ===== DROP: --inject-bogus Secret -> Secret dropped, only 3 members reach NDATA ====="
+case_start DROP "--inject-bogus Secret -> Secret dropped, only 3 members reach NDATA"
 BIRTH_DROP_WIN="$(cygpath -m "$(pwd)/$WORK/out/birth-drop.bin")"
 NDATA_DROP_WIN="$(cygpath -m "$(pwd)/$WORK/out/ndata-drop.txt")"
 : > "$OBS_LOG"
@@ -270,12 +541,13 @@ grep -q "^Rpm$" "$WORK/out/ndata-drop.txt"      || fail "drop: NDATA missing Rpm
 grep -q "^Temp$" "$WORK/out/ndata-drop.txt"     || fail "drop: NDATA missing Temp"
 grep -q "^Running$" "$WORK/out/ndata-drop.txt"  || fail "drop: NDATA missing Running"
 grep -q "^Secret$" "$WORK/out/ndata-drop.txt"   && fail "drop: Secret reached NDATA — inject-bogus did NOT drop it"
-echo "[GATE] DROP OK: Rpm/Temp/Running birthed, Secret dropped by egress-validate"
+pass "Rpm/Temp/Running birthed, Secret dropped by egress-validate"
 
 # ---------------------------------------------------------------------------
-echo "[GATE] ===== TAMPER: appended byte in registry copy -> muninn REFUSES to birth (exit 1) ====="
+case_start TAMPER "appended byte in a registry copy -> refused (exit 1)"
 cp -r "$WORK/registry" "$WORK/registry-tampered"
 printf 'X' >> "$WORK/registry-tampered/recipe/$REF/$VERSION/recipe-setpoints.yaml"
+case_inputs "$WORK/registry-tampered/recipe/$REF/$VERSION"
 
 set +e
 java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_TAMPERED_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
@@ -283,10 +555,10 @@ java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_TAMPERED_WIN" "$REF" "$VERSION" "$EN
 code=$?
 set -e
 [ "$code" -eq 1 ] || fail "feed (tamper) returned $code — expected 1 (provenance refuse before MQTT connect)"
-echo "[GATE] TAMPER OK: provenance mismatch refused (exit 1), no birth"
+pass "provenance mismatch refused (exit 1), no birth"
 
 # ---------------------------------------------------------------------------
-echo "[GATE] ===== LOCATION: --hierarchy -> NBIRTH unchanged, members on device synthetic-site:record-line-a ====="
+case_start LOCATION "--hierarchy -> NBIRTH unchanged, members on device $DEVICE"
 MAPPINGS_WIN="$(cygpath -m "$(pwd)/src/test/resources/bifrost-mappings")"
 BIRTH_LOC_WIN="$(cygpath -m "$(pwd)/$WORK/out/birth-loc.bin")"
 NDATA_LOC_WIN="$(cygpath -m "$(pwd)/$WORK/out/ndata-loc.txt")"
@@ -298,223 +570,48 @@ wait_observer_ready || fail "location: observer never printed '[OBSERVE] subscri
 
 set +e
 java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}" --hierarchy "$MAPPINGS_WIN" hierarchy-line record-line-a
+  "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}" --hierarchy "$MAPPINGS_WIN" "$STREAM" record-line-a
 code=$?
 set -e
 [ "$code" -eq 0 ] || fail "feed (location) returned $code — expected 0"
 
 poll_ndata "$WORK/out/ndata-loc.txt" "$WORK/out/birth-loc.bin" location || fail "location: observer never captured birth+ddata"
 OBS_PID=""
+case_inputs src/test/resources/bifrost-mappings
 
 cmp -s "$WORK/out/birth-loc.bin" "$CANON" || fail "location: NBIRTH bytes changed under --hierarchy"
 for mem in Rpm Temp Running Secret; do
   grep -q "^$mem$" "$WORK/out/ndata-loc.txt" || fail "location: DDATA missing member $mem"
 done
-grep -q "\[OBSERVE\] device synthetic-site:record-line-a$" "$OBS_LOG" \
-  || fail "location: no DDATA on device synthetic-site:record-line-a"
-echo "[GATE] LOCATION OK: NBIRTH byte-identical; DDATA on device synthetic-site:record-line-a"
+grep -q "\[OBSERVE\] device $DEVICE$" "$OBS_LOG" || fail "location: no DDATA on device $DEVICE"
+pass "NBIRTH byte-identical; DDATA on device $DEVICE"
 
 # ---------------------------------------------------------------------------
-echo "[GATE] ===== HIER-TAMPER: changed byte in the release's hierarchy file -> REFUSE (exit 1) ====="
+case_start HIER-TAMPER "changed byte in the release's hierarchy file -> refused (exit 1)"
 cp -r src/test/resources/bifrost-mappings "$WORK/mappings-tampered"
 sed -i 's/"Line A"/"Line X"/' "$WORK/mappings-tampered/releases/release/1.0.0/payload/hierarchy/0.json"
 cmp -s "$WORK/mappings-tampered/releases/release/1.0.0/payload/hierarchy/0.json" \
   src/test/resources/bifrost-mappings/releases/release/1.0.0/payload/hierarchy/0.json \
   && fail "hier-tamper: the edit did not change the hierarchy file"
+case_inputs "$WORK/mappings-tampered"
 
 set +e
 java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}" --hierarchy "$(cygpath -m "$(pwd)/$WORK/mappings-tampered")" hierarchy-line record-line-a
+  "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}" --hierarchy "$(cygpath -m "$(pwd)/$WORK/mappings-tampered")" "$STREAM" record-line-a
 code=$?
 set -e
 [ "$code" -eq 1 ] || fail "feed (hier-tamper) returned $code — expected 1 (refuse before MQTT connect)"
-echo "[GATE] HIER-TAMPER OK: hierarchy digest mismatch refused (exit 1), no birth"
+pass "hierarchy digest mismatch refused (exit 1), no birth"
 
 # ---------------------------------------------------------------------------
-# Attestation cases. The keys, the trust anchor and the policy are made here under build/gate (ignored by
-# git); the signed recipe and the signed hierarchy release are published by Bifrost's own CLI.
-echo "[GATE] ===== ATTESTED: signed recipe + signed hierarchy under --require-attestation -> birth ====="
-KEYS="$WORK/keys"
-SREG="$WORK/registry-signed"
-rm -rf "$KEYS" "$SREG" "$WORK/hier-bundle"
-mkdir -p "$KEYS" "$SREG/identity"
-KEYS_WIN="$(cygpath -m "$(pwd)/$KEYS")"
-SREG_WIN="$(cygpath -m "$(pwd)/$SREG")"
-: > "$SREG/identity/authorized-keys.jsonl"
-for who in alice proposer approver; do
-  java -jar "$GATES_JAR_WIN" identity keygen "$who" --out "$KEYS_WIN" 2>/dev/null | head -1 \
-    >> "$SREG/identity/authorized-keys.jsonl"
-done
-[ "$(wc -l < "$SREG/identity/authorized-keys.jsonl" | tr -d ' ')" = "3" ] || fail "attested: expected three registered keys"
-cat > "$SREG/identity/activation-policy.json" <<'JSON'
-{"version":"1","default":"deny","rules":[
- {"id":"publish-recipe","principal":"alice","action":"publish","target":"recipe-publication","kind":"recipe-setpoints","ref":"Line1-Mixer"},
- {"id":"publish-hierarchy","principal":"proposer","action":"publish","target":"mapping-publication","kind":"mapping-release","ref":"hierarchy-line"},
- {"id":"approve-hierarchy","principal":"approver","action":"approve","target":"mapping-publication","kind":"mapping-release","ref":"hierarchy-line"}]}
-JSON
-java -jar "$GATES_JAR_WIN" provenance publish "$SREG_WIN" "$SRCREPO_WIN" Line1-Mixer-1.0.0.json "$REF" "$VERSION" \
-  --by alice --by-key "$KEYS_WIN/alice.key" >/dev/null || fail "attested: signed provenance publish failed"
-[ -f "$SREG/recipe/$REF/$VERSION/manifest.dsse.json" ] || fail "attested: no manifest.dsse.json after a signed publish"
-cp -r "$HIER_BUNDLE" "$WORK/hier-bundle"
-HIER_BUNDLE_WIN="$(cygpath -m "$(pwd)/$WORK/hier-bundle")"
-SIGNERS=(--by proposer --by-key "$KEYS_WIN/proposer.key" --approved-by approver --approved-by-key "$KEYS_WIN/approver.key")
-java -jar "$GATES_JAR_WIN" mapping approve "$SREG_WIN" "$HIER_BUNDLE_WIN" approval-1 "${SIGNERS[@]}" >/dev/null \
-  || fail "attested: mapping approve failed"
-java -jar "$GATES_JAR_WIN" mapping publish "$SREG_WIN" "$HIER_BUNDLE_WIN" release 1.0.0 --approval approval-1 \
-  "${SIGNERS[@]}" >/dev/null || fail "attested: mapping publish failed"
-[ -f "$SREG/mappings/head-attestations/hierarchy-line.dsse.json" ] || fail "attested: no head attestation after a signed publish"
-
-set +e
-java -jar "$MUNINN_JAR_WIN" feed "$SREG_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" --require-attestation --hierarchy "$SREG_WIN/mappings" hierarchy-line record-line-a \
-  > "$WORK/out/attested.log" 2>&1
-code=$?
-set -e
-[ "$code" -eq 0 ] || { cat "$WORK/out/attested.log"; fail "feed (attested) returned $code — expected 0"; }
-grep -q "$REF@$VERSION attested by alice" "$WORK/out/attested.log" || fail "attested: recipe not logged as attested by alice"
-grep -q "hierarchy hierarchy-line: approval approval-1 attested; head version 1 attested by proposer and approver" \
-  "$WORK/out/attested.log" || fail "attested: hierarchy attestations not logged"
-grep -q "device synthetic-site:record-line-a" "$WORK/out/attested.log" || fail "attested: no device line"
-echo "[GATE] ATTESTED OK: signed recipe and signed hierarchy births under --require-attestation"
-
-echo "[GATE] ===== UNSIGNED-REFUSED: unsigned recipe under --require-attestation -> REFUSE (exit 1) ====="
-set +e
-java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" --require-attestation > "$WORK/out/unsigned.log" 2>&1
-code=$?
-set -e
-[ "$code" -eq 1 ] || fail "feed (unsigned-refused) returned $code — expected 1"
-grep -q "\[MUNINN\] refuse" "$WORK/out/unsigned.log" || fail "unsigned-refused: no refusal logged"
-echo "[GATE] UNSIGNED-REFUSED OK: unsigned recipe refused (exit 1), no birth"
-
-echo "[GATE] ===== DEFAULT-REFUSED: unsigned recipe with no attestation flag -> REFUSE (exit 1) ====="
-set +e
-java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" > "$WORK/out/default.log" 2>&1
-code=$?
-set -e
-[ "$code" -eq 1 ] || fail "feed (default-refused) returned $code — expected 1"
-grep -q "\[MUNINN\] refuse" "$WORK/out/default.log" || fail "default-refused: no refusal logged"
-echo "[GATE] DEFAULT-REFUSED OK: unsigned input is refused unless allowed by name"
-
-echo "[GATE] ===== ALLOW-RECIPE: --allow-unsigned-recipe lifts the recipe check only ====="
-set +e
-java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" --require-attestation --allow-unsigned-recipe \
-  --hierarchy "$SREG_WIN/mappings" hierarchy-line record-line-a > "$WORK/out/allow-recipe.log" 2>&1
-code=$?
-set -e
-[ "$code" -eq 0 ] || { cat "$WORK/out/allow-recipe.log"; fail "feed (allow-recipe, signed hierarchy) returned $code — expected 0"; }
-grep -q "is unsigned: content hash checked" "$WORK/out/allow-recipe.log" || fail "allow-recipe: unsigned recipe not logged"
-set +e
-java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" --require-attestation --allow-unsigned-recipe \
-  --hierarchy "$MAPPINGS_WIN" hierarchy-line record-line-a > "$WORK/out/allow-recipe-hier.log" 2>&1
-code=$?
-set -e
-[ "$code" -eq 1 ] || fail "feed (allow-recipe, unsigned hierarchy) returned $code — expected 1"
-grep -q "\[MUNINN\] refuse" "$WORK/out/allow-recipe-hier.log" || fail "allow-recipe: unsigned hierarchy not refused"
-echo "[GATE] ALLOW-RECIPE OK: unsigned recipe allowed by name; the unsigned hierarchy is still refused"
-
-echo "[GATE] ===== ALLOW-HIERARCHY: --allow-unsigned-hierarchy lifts the hierarchy check only (M2-01) ====="
-set +e
-java -jar "$MUNINN_JAR_WIN" feed "$SREG_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" --hierarchy "$MAPPINGS_WIN" hierarchy-line record-line-a > "$WORK/out/default-hier.log" 2>&1
-code=$?
-set -e
-[ "$code" -eq 1 ] || fail "feed (signed recipe, unsigned hierarchy, no flag) returned $code — expected 1"
-grep -q "\[MUNINN\] refuse" "$WORK/out/default-hier.log" || fail "default: unsigned hierarchy not refused"
-set +e
-java -jar "$MUNINN_JAR_WIN" feed "$SREG_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" --allow-unsigned-hierarchy \
-  --hierarchy "$MAPPINGS_WIN" hierarchy-line record-line-a > "$WORK/out/allow-hier.log" 2>&1
-code=$?
-set -e
-[ "$code" -eq 0 ] || { cat "$WORK/out/allow-hier.log"; fail "feed (allow-hierarchy, signed recipe) returned $code — expected 0"; }
-grep -q "$REF@$VERSION attested by alice" "$WORK/out/allow-hier.log" || fail "allow-hierarchy: signed recipe not logged as attested"
-set +e
-java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" --allow-unsigned-hierarchy \
-  --hierarchy "$MAPPINGS_WIN" hierarchy-line record-line-a > "$WORK/out/allow-hier-recipe.log" 2>&1
-code=$?
-set -e
-[ "$code" -eq 1 ] || fail "feed (allow-hierarchy, unsigned recipe) returned $code — expected 1"
-grep -q "\[MUNINN\] refuse" "$WORK/out/allow-hier-recipe.log" || fail "allow-hierarchy: unsigned recipe not refused"
-echo "[GATE] ALLOW-HIERARCHY OK: unsigned hierarchy refused by default, allowed by name; the unsigned recipe is still refused"
-
-# ---------------------------------------------------------------------------
-# M2-02: the head floor is a file that outlives the process. Head version 1 is trusted and recorded, a renewal
-# signs head version 2, and after a restart the version-1 attestation is refused as a rollback. The same rollback
-# without a floor file passes, so the refusal comes from the floor.
-echo "[GATE] ===== FLOOR: head floor kept across restarts refuses a rolled-back head (M2-02) ====="
-FLOOR="$WORK/floor/head-floor.json"
-rm -rf "$WORK/floor" "$WORK/head-v1"
-mkdir -p "$WORK/head-v1"
-FLOOR_WIN="$(cygpath -m "$(pwd)/$FLOOR")"
-HEAD_ATT="$SREG/mappings/head-attestations/hierarchy-line.dsse.json"
-cp "$HEAD_ATT" "$WORK/head-v1/"
-floor_feed() {  # $1=log name; returns the feed's exit code in $code
-  set +e
-  java -jar "$MUNINN_JAR_WIN" feed "$SREG_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-    "$MQTT_URL" "$GROUP" "$EDGE" --hierarchy "$SREG_WIN/mappings" hierarchy-line record-line-a "$@" \
-    > "$WORK/out/$LOGNAME.log" 2>&1
-  code=$?
-  set -e
-}
-LOGNAME=floor-v1; floor_feed --hierarchy-floor "$FLOOR_WIN"
-[ "$code" -eq 0 ] || { cat "$WORK/out/floor-v1.log"; fail "floor: head version 1 returned $code — expected 0"; }
-grep -q '"headVersion" : 1' "$FLOOR" || { cat "$FLOOR"; fail "floor: head version 1 not recorded"; }
-java -jar "$GATES_JAR_WIN" mapping sign-head "$SREG_WIN" hierarchy-line "${SIGNERS[@]}" >/dev/null \
-  || fail "floor: mapping sign-head (renew to head version 2) failed"
-cp "$HEAD_ATT" "$WORK/head-v2.dsse.json"
-LOGNAME=floor-v2; floor_feed --hierarchy-floor "$FLOOR_WIN"
-[ "$code" -eq 0 ] || { cat "$WORK/out/floor-v2.log"; fail "floor: head version 2 returned $code — expected 0"; }
-grep -q "head version 2 attested" "$WORK/out/floor-v2.log" || fail "floor: head version 2 not logged"
-grep -q '"headVersion" : 2' "$FLOOR" || { cat "$FLOOR"; fail "floor: head version 2 not recorded"; }
-cp "$FLOOR" "$WORK/floor-after-v2.json"
-cp "$WORK/head-v1/hierarchy-line.dsse.json" "$HEAD_ATT"
-LOGNAME=floor-rollback; floor_feed --hierarchy-floor "$FLOOR_WIN"
-[ "$code" -eq 1 ] || fail "floor: rolled-back head version 1 returned $code — expected 1"
-grep -q "head rollback: hierarchy-line head version 1 is below version 2" "$WORK/out/floor-rollback.log" \
-  || { cat "$WORK/out/floor-rollback.log"; fail "floor: rollback refusal not logged"; }
-cmp -s "$FLOOR" "$WORK/floor-after-v2.json" || fail "floor: the refused rollback changed the floor file"
-LOGNAME=floor-none; floor_feed
-[ "$code" -eq 0 ] || { cat "$WORK/out/floor-none.log"; fail "floor: head version 1 without a floor returned $code — expected 0 (control)"; }
-cp "$WORK/head-v2.dsse.json" "$HEAD_ATT"
-echo "[GATE] FLOOR OK: version 1 then 2 recorded; after restart version 1 refused as rollback; without a floor it passes"
-
-# ---------------------------------------------------------------------------
-# Muninn checks the publisher's grant when it verifies a recipe: at start and at every rebirth (M2, "권한 철회"
-# table). Removing the grant refuses the next start and the next rebirth; restoring it lets a new session birth.
-echo "[GATE] ===== REVOKED: publish grant removed -> next start refused (exit 1) ====="
-POLICY="$SREG/identity/activation-policy.json"
-cp "$POLICY" "$WORK/policy-granted.json"
-cat > "$WORK/policy-revoked.json" <<'JSON'
-{"version":"1","default":"deny","rules":[
- {"id":"publish-hierarchy","principal":"proposer","action":"publish","target":"mapping-publication","kind":"mapping-release","ref":"hierarchy-line"},
- {"id":"approve-hierarchy","principal":"approver","action":"approve","target":"mapping-publication","kind":"mapping-release","ref":"hierarchy-line"}]}
-JSON
-cp "$WORK/policy-revoked.json" "$POLICY"
-RECIPE_SUM_BEFORE="$(sha256sum "$SREG/recipe/$REF/$VERSION/"* | sha256sum)"
-set +e
-java -jar "$MUNINN_JAR_WIN" feed "$SREG_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" --hierarchy "$SREG_WIN/mappings" hierarchy-line record-line-a > "$WORK/out/revoked.log" 2>&1
-code=$?
-set -e
-[ "$code" -eq 1 ] || fail "feed (revoked) returned $code — expected 1"
-grep -q "\[MUNINN\] refuse" "$WORK/out/revoked.log" || fail "revoked: no refusal logged"
-[ "$(sha256sum "$SREG/recipe/$REF/$VERSION/"* | sha256sum)" = "$RECIPE_SUM_BEFORE" ] || fail "revoked: the published recipe files changed"
-cp "$WORK/policy-granted.json" "$POLICY"
-echo "[GATE] REVOKED OK: start refused with the grant removed; published files unchanged"
-
-# ---------------------------------------------------------------------------
-# Session cases (feed --session). The observer logs one '[OBSERVE] <type> seq=.. bdSeq=..' line per
-# message; each case starts its own observer and kills it afterwards.
+# Observer windows. One observer runs across a group of refused starts: every refusal must leave the
+# message count where it was, and the window closes with a start that must publish, which proves the
+# observer was listening (a 0 count on a dead observer is not a pass).
 start_session_observer() {  # $1=label
   : > "$OBS_LOG"
   java -jar "$MUNINN_JAR_WIN" observe "$MQTT_URL" "$GROUP" \
     "$(cygpath -m "$(pwd)/$WORK/out/birth-$1.bin")" "$(cygpath -m "$(pwd)/$WORK/out/ndata-$1.txt")" \
-    --expect-ndata 1000000 --timeout-ms 120000 > "$OBS_LOG" 2>&1 &
+    --expect-ndata 1000000 --timeout-ms 300000 > "$OBS_LOG" 2>&1 &
   wait_observer_ready || fail "$1: observer never printed '[OBSERVE] subscribed'"
 }
 
@@ -531,6 +628,229 @@ count_log() {  # $1=extended regex
   grep -Ec "$1" "$OBS_LOG" 2>/dev/null || true
 }
 
+MSG_RE='^\[OBSERVE\] (NBIRTH|DBIRTH|NDATA|DDATA|NDEATH|DDEATH)\b'
+msg_count() { count_log "$MSG_RE"; }
+
+feed_to() {  # $1=log file  $2=registry  $3=ref  $@=flags; one-shot feed, sets $code
+  local log="$1" reg="$2" ref="$3"; shift 3
+  set +e
+  java -jar "$MUNINN_JAR_WIN" feed "$reg" "$ref" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
+    "${FEED_MQTT_URL:-$MQTT_URL}" "$GROUP" "$EDGE" "$@" >"$log" 2>&1
+  code=$?
+  set -e
+}
+
+expect_refused() {  # $1=refusal reason (ERE)  $2=registry  $3=ref  $@=flags; needs an open observer window
+  local reason="$1" log="$WORK/out/${CASE//\//_}.log" before
+  shift
+  before="$(msg_count)"
+  feed_to "$log" "$@"
+  [ "$code" -eq 1 ] || { cat "$log"; fail "exit $code, expected 1"; }
+  grep -Eq "^\[MUNINN\] refuse: .*($reason)" "$log" \
+    || fail "refusal reason is not /$reason/: $(grep -m1 'refuse' "$log" || echo none)"
+  grep -q "\[MUNINN\] birthed" "$log" && fail "a refused start reports a birth"
+  sleep 1
+  [ "$(msg_count)" -eq "$before" ] || fail "$(( $(msg_count) - before )) messages published during a refused start"
+  REFUSAL="exit 1; $(grep -m1 '\[MUNINN\] refuse' "$log" | tr -d '\r'); 0 messages"
+}
+
+expect_published() {  # $1=label  $2=message count before the start; the start must add messages
+  local before="$2"
+  wait_log "^\[OBSERVE\] (NDATA|DDATA)" "$1: the control start published nothing, so the observer cannot vouch for 0 counts"
+  [ "$(msg_count)" -gt "$before" ] || fail "$1: no messages after the control start"
+}
+
+# ---------------------------------------------------------------------------
+# B2-01: Muninn reads Bifrost's own B2 publication. Verification runs before any connect; the broker URL
+# is a closed port, so the run stops at the connection (exit 2) after the verdict and births nothing.
+case_start B2-01/bifrost-recipe "Bifrost's positive $B2_REF@$VERSION verified unchanged, publisher $B2_PUBLISHER, no refusal"
+case_inputs "$B2_POS"
+FEED_MQTT_URL="$CLOSED_MQTT_URL" feed_to "$WORK/out/b2-bifrost-recipe.log" "$(cygpath -m "$(pwd)/$B2_POS")" "$B2_REF"
+grep -q "\[MUNINN\] refuse" "$WORK/out/b2-bifrost-recipe.log" && { cat "$WORK/out/b2-bifrost-recipe.log"; fail "Muninn refused Bifrost's positive publication"; }
+grep -q "^\[MUNINN\] $B2_REF@$VERSION attested by $B2_PUBLISHER" "$WORK/out/b2-bifrost-recipe.log" \
+  || { cat "$WORK/out/b2-bifrost-recipe.log"; fail "verification did not name publisher $B2_PUBLISHER"; }
+[ "$code" -eq 2 ] || fail "exit $code, expected 2 (stopped at the closed broker port after verification)"
+pass "attested by $B2_PUBLISHER (= b2-summary publisher); stopped at the closed broker port, exit 2"
+
+start_session_observer b2-nc
+WIN_BEFORE="$(msg_count)"
+for v in "tamper-body|provenance mismatch" "tamper-manifest|provenance mismatch" \
+         "tamper-attestation|attestation refused: no signature verifies for publisher '$B2_PUBLISHER'" \
+         "revoked|attestation refused: policy does not grant '$B2_PUBLISHER' publish on recipe-setpoints $B2_REF"; do
+  name="${v%%|*}"; reason="${v#*|}"
+  bifrost_reason="$("$PY" -c 'import json,sys; print([c["reason"] for c in json.load(open(sys.argv[1]))["cases"] if c["id"]==sys.argv[2]][0])' "$B2/b2-summary.json" "$name")"
+  case_start "B2-01/nc-$name" "refused: $reason; 0 messages (Bifrost: $bifrost_reason)"
+  case_inputs "$B2/$name/registry"
+  expect_refused "$reason" "$(cygpath -m "$(pwd)/$B2/$name/registry")" "$B2_REF"
+  pass "$REFUSAL"
+done
+
+case_start B2-01/start "default settings (no trust flag): signed UDT + signed hierarchy birth, publisher $B2_PUBLISHER, DDATA on $DEVICE"
+case_inputs "$SREG/recipe/$REF/$VERSION" "$SREG/mappings/heads/$STREAM.json" "$HEAD_ATT"
+feed_to "$WORK/out/b2-start.log" "$SREG_WIN" "$REF" --hierarchy "$SREG_WIN/mappings" "$STREAM" record-line-a
+[ "$code" -eq 0 ] || { cat "$WORK/out/b2-start.log"; fail "exit $code, expected 0"; }
+expect_published B2-01/start "$WIN_BEFORE"
+grep -q "^\[MUNINN\] $REF@$VERSION attested by $B2_PUBLISHER" "$WORK/out/b2-start.log" || fail "recipe not attested by $B2_PUBLISHER"
+grep -q "hierarchy $STREAM: approval approval-1 attested; head version 1 attested by proposer and approver" \
+  "$WORK/out/b2-start.log" || fail "hierarchy attestations not logged"
+wait_log "^\[OBSERVE\] device $DEVICE" "B2-01/start: no DDATA on $DEVICE"
+cmp -s "$WORK/out/birth-b2-nc.bin" "$SCANON" || fail "NBIRTH bytes not byte-identical to the signed registry"
+[ "$(count_log '^\[OBSERVE\] NBIRTH')" -eq 1 ] || fail "expected exactly one NBIRTH in the window (the refusals published none)"
+for mem in Rpm Temp Running Secret; do grep -q "^$mem$" "$WORK/out/ndata-b2-nc.txt" || fail "DDATA missing $mem"; done
+kill_by_mainclass "$MUNINN_JAR_WIN observe"
+pass "exit 0; attested by $B2_PUBLISHER; approval and head v1 attested; NBIRTH byte-identical; 4 members on $DEVICE"
+
+# ---------------------------------------------------------------------------
+# M2-01: each unsigned input refused by default; each allow flag lifts only its own input.
+UNSIGNED_RECIPE_RE="attestation refused: $REF@$VERSION is an unsigned publication"
+UNSIGNED_HIER_RE="has no approval attestation"
+BADHEAD="$WORK/registry-badhead"
+cp -R "$SREG" "$BADHEAD"
+"$PY" - "$BADHEAD/mappings/head-attestations/$STREAM.dsse.json" <<'PY'
+import re, sys
+p = sys.argv[1]
+b = open(p, "rb").read().decode("utf-8")
+m = re.search(r'"sig"\s*:\s*"([A-Za-z0-9+/=_-]{16,})"', b)
+i = m.start(1) + 8
+out = b[:i] + ("B" if b[i] != "B" else "C") + b[i + 1:]
+assert out != b
+open(p, "wb").write(out.encode("utf-8"))
+PY
+BADHEAD_WIN="$(cygpath -m "$(pwd)/$BADHEAD")"
+UNS_HIER=(--hierarchy "$MAPPINGS_WIN" "$STREAM" record-line-a)
+SIG_HIER=(--hierarchy "$SREG_WIN/mappings" "$STREAM" record-line-a)
+
+start_session_observer m2-01
+WIN_BEFORE="$(msg_count)"
+case_start M2-01/recipe-unsigned-default "unsigned recipe, no flag -> refused: unsigned publication; 0 messages"
+case_inputs "$WORK/registry/recipe/$REF/$VERSION"
+expect_refused "$UNSIGNED_RECIPE_RE" "$REGISTRY_WIN" "$REF"
+pass "$REFUSAL"
+
+case_start M2-01/hierarchy-unsigned-default "signed recipe + unsigned hierarchy, no flag -> refused: no approval attestation; 0 messages"
+case_inputs "$SREG/recipe/$REF/$VERSION" src/test/resources/bifrost-mappings
+expect_refused "$UNSIGNED_HIER_RE" "$SREG_WIN" "$REF" "${UNS_HIER[@]}"
+pass "$REFUSAL"
+
+case_start M2-01/recipe-unsigned-require-attestation "unsigned recipe under --require-attestation -> refused; 0 messages"
+case_inputs "$WORK/registry/recipe/$REF/$VERSION"
+expect_refused "$UNSIGNED_RECIPE_RE" "$REGISTRY_WIN" "$REF" --require-attestation
+pass "$REFUSAL"
+
+case_start M2-01/allow-recipe-keeps-hierarchy "--allow-unsigned-recipe, unsigned recipe + unsigned hierarchy -> refused for the hierarchy"
+case_inputs "$WORK/registry/recipe/$REF/$VERSION" src/test/resources/bifrost-mappings
+expect_refused "$UNSIGNED_HIER_RE" "$REGISTRY_WIN" "$REF" --allow-unsigned-recipe "${UNS_HIER[@]}"
+pass "$REFUSAL"
+
+case_start M2-01/allow-hierarchy-keeps-recipe "--allow-unsigned-hierarchy, unsigned recipe + unsigned hierarchy -> refused for the recipe"
+case_inputs "$WORK/registry/recipe/$REF/$VERSION" src/test/resources/bifrost-mappings
+expect_refused "$UNSIGNED_RECIPE_RE" "$REGISTRY_WIN" "$REF" --allow-unsigned-hierarchy "${UNS_HIER[@]}"
+pass "$REFUSAL"
+
+case_start M2-01/allow-recipe-keeps-signature "both allow flags do not accept Bifrost's tamper-attestation recipe"
+case_inputs "$B2/tamper-attestation/registry"
+expect_refused "attestation refused: no signature verifies for publisher '$B2_PUBLISHER'" \
+  "$(cygpath -m "$(pwd)/$B2/tamper-attestation/registry")" "$B2_REF" "${UNSIGNED[@]}"
+pass "$REFUSAL"
+
+case_start M2-01/allow-hierarchy-keeps-signature "both allow flags do not accept a head attestation with a changed signature"
+case_inputs "$BADHEAD/mappings/head-attestations/$STREAM.dsse.json"
+expect_refused "head attestation refused" "$SREG_WIN" "$REF" "${UNSIGNED[@]}" --hierarchy "$BADHEAD_WIN/mappings" "$STREAM" record-line-a
+pass "$REFUSAL"
+
+case_start M2-01/allow-recipe-control "--allow-unsigned-recipe, unsigned recipe + signed hierarchy -> births (the flag works)"
+case_inputs "$WORK/registry/recipe/$REF/$VERSION" "$SREG/mappings/heads/$STREAM.json"
+feed_to "$WORK/out/m2-01-allow-recipe.log" "$REGISTRY_WIN" "$REF" --allow-unsigned-recipe "${SIG_HIER[@]}"
+[ "$code" -eq 0 ] || { cat "$WORK/out/m2-01-allow-recipe.log"; fail "exit $code, expected 0"; }
+grep -q "is unsigned: content hash checked" "$WORK/out/m2-01-allow-recipe.log" || fail "unsigned recipe not logged as unsigned"
+grep -q "head version 1 attested by proposer and approver" "$WORK/out/m2-01-allow-recipe.log" || fail "signed head not logged"
+expect_published M2-01/allow-recipe-control "$WIN_BEFORE"
+pass "exit 0; recipe unsigned (content hash checked), hierarchy head v1 attested; messages published"
+
+case_start M2-01/allow-hierarchy-control "--allow-unsigned-hierarchy, signed recipe + unsigned hierarchy -> births (the flag works)"
+case_inputs "$SREG/recipe/$REF/$VERSION" src/test/resources/bifrost-mappings
+before="$(msg_count)"
+feed_to "$WORK/out/m2-01-allow-hier.log" "$SREG_WIN" "$REF" --allow-unsigned-hierarchy "${UNS_HIER[@]}"
+[ "$code" -eq 0 ] || { cat "$WORK/out/m2-01-allow-hier.log"; fail "exit $code, expected 0"; }
+grep -q "^\[MUNINN\] $REF@$VERSION attested by $B2_PUBLISHER" "$WORK/out/m2-01-allow-hier.log" || fail "signed recipe not attested"
+t=0; until [ "$(msg_count)" -gt "$before" ]; do sleep 0.5; t=$((t + 1)); [ "$t" -lt 40 ] || fail "no messages after the start"; done
+kill_by_mainclass "$MUNINN_JAR_WIN observe"
+pass "exit 0; recipe attested by $B2_PUBLISHER, unsigned hierarchy allowed by name; messages published"
+
+# ---------------------------------------------------------------------------
+# M2-02: the head floor is a file outside the registry that outlives the process. Head version 1, then
+# the renewed version 2 (= N) are trusted and recorded; each later start is a new process.
+FLOOR="$WORK/floor/head-floor.json"
+FLOOR_WIN="$(cygpath -m "$(pwd)/$FLOOR")"
+rm -rf "$WORK/floor" "$WORK/head-v1"
+mkdir -p "$WORK/head-v1"
+cp "$HEAD_ATT" "$WORK/head-v1/"
+
+case_start M2-02/trust-head-n-1 "head version 1 trusted with --hierarchy-floor; the floor records version 1"
+case_inputs "$SREG/mappings/heads/$STREAM.json" "$HEAD_ATT"
+feed_to "$WORK/out/floor-v1.log" "$SREG_WIN" "$REF" "${SIG_HIER[@]}" --hierarchy-floor "$FLOOR_WIN"
+[ "$code" -eq 0 ] || { cat "$WORK/out/floor-v1.log"; fail "exit $code, expected 0"; }
+grep -q '"headVersion" : 1' "$FLOOR" || { cat "$FLOOR"; fail "head version 1 not recorded"; }
+pass "exit 0; floor records head version 1"
+
+case_start M2-02/trust-head-n "head renewed to version 2 (N) by Bifrost's sign-head; trusted and recorded"
+gates mapping sign-head "$SREG_WIN" "$STREAM" "${SIGNERS[@]}" >/dev/null || fail "mapping sign-head (renew to version 2) failed"
+cp "$HEAD_ATT" "$WORK/head-v2.dsse.json"
+case_inputs "$SREG/mappings/heads/$STREAM.json" "$HEAD_ATT"
+feed_to "$WORK/out/floor-v2.log" "$SREG_WIN" "$REF" "${SIG_HIER[@]}" --hierarchy-floor "$FLOOR_WIN"
+[ "$code" -eq 0 ] || { cat "$WORK/out/floor-v2.log"; fail "exit $code, expected 0"; }
+grep -q "head version 2 attested" "$WORK/out/floor-v2.log" || fail "head version 2 not logged"
+grep -q '"headVersion" : 2' "$FLOOR" || { cat "$FLOOR"; fail "head version 2 not recorded"; }
+cp "$FLOOR" "$WORK/floor-after-v2.json"
+pass "exit 0; floor records head version 2"
+
+start_session_observer m2-02
+WIN_BEFORE="$(msg_count)"
+case_start M2-02/floor-refuses-n-1 "restart with the floor, head version 1 back in place -> refused as a rollback; floor unchanged; 0 messages"
+cp "$WORK/head-v1/$STREAM.dsse.json" "$HEAD_ATT"
+case_inputs "$HEAD_ATT" "$FLOOR"
+expect_refused "head rollback: $STREAM head version 1 is below version 2" "$SREG_WIN" "$REF" "${SIG_HIER[@]}" --hierarchy-floor "$FLOOR_WIN"
+cmp -s "$FLOOR" "$WORK/floor-after-v2.json" || fail "the refused start changed the floor file"
+pass "$REFUSAL; floor file unchanged"
+
+case_start M2-02/floor-refuses-other-body-n "restart with the floor, a validly signed head version 2 with other bytes -> refused; floor unchanged; 0 messages"
+cp "$WORK/head-v2.dsse.json" "$HEAD_ATT"
+case_inputs "$OREG/mappings/heads/$STREAM.json" "$OREG/mappings/head-attestations/$STREAM.dsse.json" "$FLOOR"
+expect_refused "head floor refused: $STREAM head version 2 has other bytes than when it was trusted" \
+  "$SREG_WIN" "$REF" --hierarchy "$OREG_WIN/mappings" "$STREAM" record-line-a --hierarchy-floor "$FLOOR_WIN"
+cmp -s "$FLOOR" "$WORK/floor-after-v2.json" || fail "the refused start changed the floor file"
+pass "$REFUSAL; floor file unchanged"
+
+case_start M2-02/floor-accepts-n "restart with the floor, the trusted head version 2 -> births (control)"
+case_inputs "$HEAD_ATT" "$FLOOR"
+feed_to "$WORK/out/floor-n.log" "$SREG_WIN" "$REF" "${SIG_HIER[@]}" --hierarchy-floor "$FLOOR_WIN"
+[ "$code" -eq 0 ] || { cat "$WORK/out/floor-n.log"; fail "exit $code, expected 0"; }
+expect_published M2-02/floor-accepts-n "$WIN_BEFORE"
+cmp -s "$FLOOR" "$WORK/floor-after-v2.json" || fail "the same head changed the floor file"
+kill_by_mainclass "$MUNINN_JAR_WIN observe"
+pass "exit 0; head version 2 births; floor file unchanged"
+
+# Without a floor file the same inputs pass, so the refusals above come from the floor (separate runs).
+case_start M2-02/no-floor-n-1 "no floor: head version 1 -> births"
+cp "$WORK/head-v1/$STREAM.dsse.json" "$HEAD_ATT"
+case_inputs "$HEAD_ATT"
+feed_to "$WORK/out/no-floor-v1.log" "$SREG_WIN" "$REF" "${SIG_HIER[@]}"
+cp "$WORK/head-v2.dsse.json" "$HEAD_ATT"
+[ "$code" -eq 0 ] || { cat "$WORK/out/no-floor-v1.log"; fail "exit $code, expected 0"; }
+grep -q "head version 1 attested" "$WORK/out/no-floor-v1.log" || fail "head version 1 not logged"
+pass "exit 0; head version 1 attested"
+
+case_start M2-02/no-floor-other-body-n "no floor: the other head version 2 -> births"
+case_inputs "$OREG/mappings/heads/$STREAM.json"
+feed_to "$WORK/out/no-floor-other.log" "$SREG_WIN" "$REF" --hierarchy "$OREG_WIN/mappings" "$STREAM" record-line-a
+[ "$code" -eq 0 ] || { cat "$WORK/out/no-floor-other.log"; fail "exit $code, expected 0"; }
+grep -q "head version 2 attested" "$WORK/out/no-floor-other.log" || fail "head version 2 not logged"
+cmp -s "$FLOOR" "$WORK/floor-after-v2.json" || fail "a run without --hierarchy-floor changed the floor file"
+pass "exit 0; the other head version 2 attested"
+
+# ---------------------------------------------------------------------------
+# Session cases (feed --session). The observer logs one '[OBSERVE] <type> seq=.. bdSeq=..' line per
+# message; each case starts its own observer and kills it afterwards.
 session_feed() {  # $1=registry dir  $@=extra flags; runs in the background, sets FEED_JOB
   local reg="$1"; shift
   java -jar "$MUNINN_JAR_WIN" feed "$reg" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
@@ -543,7 +863,7 @@ host() {
 }
 
 # ---------------------------------------------------------------------------
-echo "[GATE] ===== SESSION: --session 300 --max-cycles 4 -> NBIRTH seq 0, NDATA seq 1..4, NDEATH ====="
+case_start SESSION "--session 300 --max-cycles 4 -> NBIRTH seq 0, NDATA seq 1..4, NDEATH"
 start_session_observer session
 set +e
 java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
@@ -558,11 +878,11 @@ for n in 1 2 3 4; do
 done
 [ "$(count_log '^\[OBSERVE\] NDATA')" -eq 4 ] || fail "session: expected exactly 4 NDATA"
 cmp -s "$WORK/out/birth-session.bin" "$CANON" || fail "session: NBIRTH bytes not byte-identical to the registry"
-kill_by_mainclass "muninn.jar observe"
-echo "[GATE] SESSION OK: NBIRTH seq 0 bdSeq 0 byte-identical; NDATA seq 1..4; NDEATH bdSeq 0; exit 0"
+kill_by_mainclass "$MUNINN_JAR_WIN observe"
+pass "NBIRTH seq 0 bdSeq 0 byte-identical; NDATA seq 1..4; NDEATH bdSeq 0; exit 0"
 
 # ---------------------------------------------------------------------------
-echo "[GATE] ===== REBIRTH: NCMD rebirth -> verified again, NBIRTH seq 0 with the same bdSeq ====="
+case_start REBIRTH "NCMD rebirth -> verified again, NBIRTH seq 0 with the same bdSeq"
 start_session_observer rebirth
 session_feed "$REGISTRY_WIN" --session 300 --max-cycles 15
 wait_log "^\[OBSERVE\] NDATA seq=2$" "rebirth: session never reached NDATA seq=2"
@@ -574,11 +894,11 @@ set +e; wait "$FEED_JOB"; code=$?; set -e
 awk '/NBIRTH/{b++} b==2 && /NDATA seq=1$/{ok=1} END{exit !ok}' "$OBS_LOG" \
   || fail "rebirth: seq did not restart at 1 after the second NBIRTH"
 cmp -s "$WORK/out/birth-rebirth.bin" "$CANON" || fail "rebirth: second NBIRTH not byte-identical"
-kill_by_mainclass "muninn.jar observe"
-echo "[GATE] REBIRTH OK: second NBIRTH seq 0 bdSeq 0 byte-identical; data seq restarted"
+kill_by_mainclass "$MUNINN_JAR_WIN observe"
+pass "second NBIRTH seq 0 bdSeq 0 byte-identical; data seq restarted"
 
 # ---------------------------------------------------------------------------
-echo "[GATE] ===== REBIRTH-TAMPER: registry changed under a live session -> rebirth refused, NDEATH, exit 1 ====="
+case_start REBIRTH-TAMPER "registry changed under a live session -> rebirth refused, NDEATH, exit 1"
 rm -rf "$WORK/registry-live"
 cp -r "$WORK/registry" "$WORK/registry-live"
 start_session_observer rebirth-tamper
@@ -590,12 +910,24 @@ wait_log "^\[OBSERVE\] NDEATH bdSeq=0$" "rebirth-tamper: no NDEATH after the ref
 set +e; wait "$FEED_JOB"; code=$?; set -e
 [ "$code" -eq 1 ] || fail "rebirth-tamper: session returned $code — expected 1"
 [ "$(count_log '^\[OBSERVE\] NBIRTH')" -eq 1 ] || fail "rebirth-tamper: a second NBIRTH was published"
-grep -q "\[MUNINN\] refuse" "$WORK/out/feed.log" || fail "rebirth-tamper: no refusal logged"
-kill_by_mainclass "muninn.jar observe"
-echo "[GATE] REBIRTH-TAMPER OK: rebirth refused, NDEATH bdSeq 0, exit 1"
+grep -q "\[MUNINN\] refuse: provenance mismatch" "$WORK/out/feed.log" || fail "rebirth-tamper: no provenance mismatch refusal logged"
+kill_by_mainclass "$MUNINN_JAR_WIN observe"
+pass "rebirth refused (provenance mismatch), NDEATH bdSeq 0, exit 1, one NBIRTH"
 
 # ---------------------------------------------------------------------------
-echo "[GATE] ===== REBIRTH-REVOKED: publish grant removed under a live session -> rebirth refused (M2) ====="
+# Muninn checks the publisher's grant when it verifies a recipe: at start and at every rebirth (M2, the
+# revocation table). Removing the grant refuses the next rebirth and the next start; restoring it lets a
+# new session birth.
+cp "$POLICY" "$WORK/policy-granted.json"
+"$PY" - "$POLICY" "$WORK/policy-revoked.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+d["rules"] = [r for r in d["rules"] if r["id"] != "gate-publish-udt"]
+open(sys.argv[2], "w", encoding="utf-8", newline="\n").write(json.dumps(d, indent=1) + "\n")
+PY
+REVOKED_RE="attestation refused: policy does not grant '$B2_PUBLISHER' publish on recipe-setpoints $REF"
+
+case_start REBIRTH-REVOKED "publish grant removed under a live signed session -> rebirth refused, NDEATH, exit 1"
 signed_session() {  # $@=extra flags; signed recipe, no allow flag; runs in the background, sets FEED_JOB
   java -jar "$MUNINN_JAR_WIN" feed "$SREG_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
     "$MQTT_URL" "$GROUP" "$EDGE" "$@" > "$WORK/out/feed.log" 2>&1 &
@@ -605,45 +937,75 @@ start_session_observer rebirth-revoked
 signed_session --session 300
 wait_log "^\[OBSERVE\] NDATA seq=2$" "rebirth-revoked: session never reached NDATA seq=2"
 cp "$WORK/policy-revoked.json" "$POLICY"
+case_inputs "$POLICY"
 host rebirth "$GROUP" "$EDGE"
 wait_log "^\[OBSERVE\] NDEATH bdSeq=0$" "rebirth-revoked: no NDEATH after the refused rebirth"
 set +e; wait "$FEED_JOB"; code=$?; set -e
 [ "$code" -eq 1 ] || fail "rebirth-revoked: session returned $code — expected 1"
 [ "$(count_log '^\[OBSERVE\] NBIRTH')" -eq 1 ] || fail "rebirth-revoked: a second NBIRTH was published"
-grep -q "\[MUNINN\] refuse" "$WORK/out/feed.log" || fail "rebirth-revoked: no refusal logged"
+grep -Eq "\[MUNINN\] refuse: $REVOKED_RE" "$WORK/out/feed.log" || fail "rebirth-revoked: refusal reason is not the missing grant"
 cp "$WORK/out/feed.log" "$WORK/out/rebirth-revoked-feed.log"
-kill_by_mainclass "muninn.jar observe"
-echo "[GATE] REBIRTH-REVOKED OK: rebirth refused with the grant removed, NDEATH, exit 1, one NBIRTH"
+kill_by_mainclass "$MUNINN_JAR_WIN observe"
+pass "rebirth refused (grant missing), NDEATH, exit 1, one NBIRTH"
 
-echo "[GATE] ===== RESTORED: grant restored -> a new session births and sends data again (M2-03) ====="
+# ---------------------------------------------------------------------------
+# M2-03: one observer from the first refused start to the end of the restored session. Nothing may be
+# published while a start is refused; after the grant and the head are restored a new session births the
+# verified bytes and sends data, and the floor still holds the trusted head.
+start_session_observer m2-03
+case_start M2-03/refused-revoked-start "grant removed -> next start refused for the grant; published files unchanged; 0 messages"
+RECIPE_SUM_BEFORE="$(sha_of "$SREG/recipe/$REF/$VERSION")"
+case_inputs "$POLICY" "$SREG/recipe/$REF/$VERSION"
+expect_refused "$REVOKED_RE" "$SREG_WIN" "$REF" "${SIG_HIER[@]}" --hierarchy-floor "$FLOOR_WIN"
+[ "$(sha_of "$SREG/recipe/$REF/$VERSION")" = "$RECIPE_SUM_BEFORE" ] || fail "the published recipe files changed"
+pass "$REFUSAL; published files unchanged"
+
+case_start M2-03/refused-rollback-start "grant restored, head version 1 in place -> refused as a rollback; 0 messages"
 cp "$WORK/policy-granted.json" "$POLICY"
-start_session_observer restored
+cp "$WORK/head-v1/$STREAM.dsse.json" "$HEAD_ATT"
+case_inputs "$POLICY" "$HEAD_ATT" "$FLOOR"
+expect_refused "head rollback: $STREAM head version 1 is below version 2" "$SREG_WIN" "$REF" "${SIG_HIER[@]}" --hierarchy-floor "$FLOOR_WIN"
+pass "$REFUSAL"
+
+case_start M2-03/restored-session "grant and head version 2 restored -> new session: one NBIRTH byte-identical, DBIRTH, DDATA x3 on $DEVICE; nothing before it"
+cp "$WORK/head-v2.dsse.json" "$HEAD_ATT"
+case_inputs "$POLICY" "$HEAD_ATT" "$FLOOR" "$SREG/recipe/$REF/$VERSION"
+[ "$(msg_count)" -eq 0 ] || fail "the observer saw $(msg_count) messages before the restored session"
 set +e
 java -jar "$MUNINN_JAR_WIN" feed "$SREG_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" --session 300 --max-cycles 3 > "$WORK/out/restored.log" 2>&1
+  "$MQTT_URL" "$GROUP" "$EDGE" "${SIG_HIER[@]}" --hierarchy-floor "$FLOOR_WIN" --session 300 --max-cycles 3 \
+  > "$WORK/out/restored.log" 2>&1
 code=$?
 set -e
 [ "$code" -eq 0 ] || { cat "$WORK/out/restored.log"; fail "restored: session returned $code — expected 0"; }
-wait_log "^\[OBSERVE\] NDEATH bdSeq=0$" "restored: no NDEATH after the last cycle"
-grep -q "$REF@$VERSION attested by alice" "$WORK/out/restored.log" || fail "restored: recipe not logged as attested by alice"
-[ "$(count_log '^\[OBSERVE\] NBIRTH seq=0 bdSeq=0$')" -eq 1 ] || fail "restored: expected one NBIRTH"
-for n in 1 2 3; do grep -q "^\[OBSERVE\] NDATA seq=$n$" "$OBS_LOG" || fail "restored: no NDATA seq=$n"; done
-[ "$(count_log '^\[OBSERVE\] NDATA')" -eq 3 ] || fail "restored: expected exactly 3 NDATA"
-kill_by_mainclass "muninn.jar observe"
-echo "[GATE] RESTORED OK: with the grant restored a new session births and sends NDATA seq 1..3"
+wait_log "^\[OBSERVE\] NDEATH bdSeq=0" "restored: no NDEATH after the last cycle"
+grep -q "^\[MUNINN\] $REF@$VERSION attested by $B2_PUBLISHER" "$WORK/out/restored.log" || fail "restored: recipe not attested by $B2_PUBLISHER"
+grep -q "head version 2 attested" "$WORK/out/restored.log" || fail "restored: head version 2 not logged"
+[ "$(count_log '^\[OBSERVE\] NBIRTH seq=0 bdSeq=0')" -eq 1 ] || fail "restored: expected one NBIRTH seq=0 bdSeq=0"
+[ "$(count_log '^\[OBSERVE\] NBIRTH')" -eq 1 ] || fail "restored: more than one NBIRTH in the window"
+[ "$(count_log '^\[OBSERVE\] DBIRTH')" -eq 1 ] || fail "restored: expected one DBIRTH"
+[ "$(count_log '^\[OBSERVE\] DDATA')" -eq 3 ] || fail "restored: expected exactly 3 DDATA"
+[ "$(count_log '^\[OBSERVE\] NDATA')" -eq 0 ] || fail "restored: NDATA on the node while a device is named"
+[ "$(grep -c "^\[OBSERVE\] device " "$OBS_LOG")" = "$(grep -c "^\[OBSERVE\] device $DEVICE" "$OBS_LOG")" ] \
+  || fail "restored: data on a device other than $DEVICE"
+grep -Em1 "$MSG_RE" "$OBS_LOG" | grep -q "NBIRTH" || fail "restored: the first message in the window is not the new NBIRTH"
+cmp -s "$WORK/out/birth-m2-03.bin" "$SCANON" || fail "restored: NBIRTH bytes not byte-identical to the signed registry"
+cmp -s "$FLOOR" "$WORK/floor-after-v2.json" || fail "restored: the floor no longer holds the trusted head version 2"
+kill_by_mainclass "$MUNINN_JAR_WIN observe"
+pass "exit 0; refusals published 0 messages; one NBIRTH byte-identical, one DBIRTH, DDATA x3 on $DEVICE; floor still head v2"
 
 # ---------------------------------------------------------------------------
-echo "[GATE] ===== WILL: session killed without NDEATH -> broker delivers the Will NDEATH ====="
+case_start WILL "session killed without NDEATH -> broker delivers the Will NDEATH"
 start_session_observer will
 session_feed "$REGISTRY_WIN" --session 300
 wait_log "^\[OBSERVE\] NDATA seq=2$" "will: session never reached NDATA seq=2"
-kill_by_mainclass "muninn.jar feed"
+kill_by_mainclass "$MUNINN_JAR_WIN feed"
 wait_log "^\[OBSERVE\] NDEATH bdSeq=0$" "will: broker did not deliver the Will NDEATH"
-kill_by_mainclass "muninn.jar observe"
-echo "[GATE] WILL OK: forced kill -> Will NDEATH bdSeq 0 from the broker"
+kill_by_mainclass "$MUNINN_JAR_WIN observe"
+pass "forced kill -> Will NDEATH bdSeq 0 from the broker"
 
 # ---------------------------------------------------------------------------
-echo "[GATE] ===== HOST: --primary-host -> birth waits for online; offline -> NDEATH, next bdSeq ====="
+case_start HOST "--primary-host -> birth waits for online; offline -> NDEATH, next bdSeq"
 HOST_ID="gate-host-$$-$RANDOM"
 start_session_observer host
 session_feed "$REGISTRY_WIN" --session 300 --primary-host "$HOST_ID"
@@ -659,14 +1021,14 @@ host state "$HOST_ID" false 1000
 wait_log "^\[OBSERVE\] NDEATH bdSeq=0$" "host: no NDEATH after STATE offline"
 host state "$HOST_ID" true 2000
 wait_log "^\[OBSERVE\] NBIRTH seq=0 bdSeq=1$" "host: no NBIRTH with the next bdSeq after STATE online"
-kill_by_mainclass "muninn.jar feed"
+kill_by_mainclass "$MUNINN_JAR_WIN feed"
 wait_log "^\[OBSERVE\] NDEATH bdSeq=1$" "host: Will of the second session did not carry bdSeq=1"
-kill_by_mainclass "muninn.jar observe"
-echo "[GATE] HOST OK: birth waited for online; stale offline ignored; offline -> NDEATH 0; online -> NBIRTH bdSeq 1"
+kill_by_mainclass "$MUNINN_JAR_WIN observe"
+pass "birth waited for online; stale offline ignored; offline -> NDEATH 0; online -> NBIRTH bdSeq 1"
 
 # ---------------------------------------------------------------------------
 # Last on purpose: it stops the broker.
-echo "[GATE] ===== BROKER-LOSS: broker stops while the session waits for its host -> exit 2 ====="
+case_start BROKER-LOSS "broker stops while the session waits for its host -> exit 2"
 session_feed "$REGISTRY_WIN" --session 300 --primary-host "gate-absent-host-$$-$RANDOM"
 t=0
 until grep -q "\[MUNINN\] session up" "$WORK/out/feed.log" 2>/dev/null; do
@@ -676,15 +1038,16 @@ docker compose -f "$COMPOSE_WIN" stop hivemq-ce >/dev/null 2>&1 || fail "broker-
 set +e; wait "$FEED_JOB"; code=$?; set -e
 [ "$code" -eq 2 ] || fail "broker-loss: session returned $code — expected 2"
 grep -q "broker connection lost" "$WORK/out/feed.log" || fail "broker-loss: no 'broker connection lost' in the feed log"
-echo "[GATE] BROKER-LOSS OK: lost broker connection while waiting for the host ended the session (exit 2)"
+pass "lost broker connection while waiting for the host ended the session (exit 2)"
 
 # ---------------------------------------------------------------------------
-echo "[GATE] step 7: teardown"
-[ -n "$SIM_PID" ] && taskkill //F //T //PID "$SIM_PID" >/dev/null 2>&1 || true
-kill_by_mainclass "bifrost-sim.jar" || true
-kill_by_mainclass "muninn.jar" || true
+echo "[GATE] teardown"
+[ -n "$SIM_PID" ] && kill_pid "$SIM_PID"
+kill_by_mainclass "$SIM_JAR_WIN" || true
+kill_by_mainclass "$MUNINN_JAR_WIN" || true
 docker compose -f "$COMPOSE_WIN" stop hivemq-ce >/dev/null 2>&1 || true
 
+write_report ""
 echo ""
-echo "[GATE] PASS run-muninn-gate.sh"
+echo "[GATE] PASS run-muninn-gate.sh (${#ALL_CASES[@]} cases, report $REPORT_DIR)"
 exit 0

@@ -111,7 +111,8 @@ Muninn은 모든 인스턴스 멤버에서 값만 꺼내지 않고 OPC UA DataVa
 - 변조된 레지스트리 거부(종료 코드 1)
 - Bifrost가 발행한 매핑 릴리스(Bifrost 자체 합성 플랜트로 `src/test/resources/bifrost-mappings`에 커밋됨)에 `--hierarchy`를 적용했을 때 NBIRTH는 바이트 단위로 동일하게 유지되고, 모든 멤버가 디바이스 `synthetic-site:record-line-a`의 DDATA로 도착
 - 그 릴리스의 계층 파일 사본에서 1바이트를 바꾼 경우 거부(종료 코드 1)
-- `build/gate` 아래에 키, 신뢰 앵커, 정책을 만들고(서명된 결과물은 커밋하지 않음) Bifrost 자체 CLI로 레시피는 서명해 발행하고 계층 릴리스는 승인 증명과 head 증명을 붙여 발행한 뒤 `feed --require-attestation`이 birth하고 두 증명을 모두 로그에 기록
+- 게이트는 Bifrost의 `scripts/make-b2-fixtures.sh`가 만든 서명 시험 자료(신뢰 앵커, 정책, 발행자 `b2-publisher`) 사본을 사용한다. 그 위에서 Bifrost 자체 CLI로 `b2-publisher`가 서명한 UDT를 발행하고, 승인 증명과 head 증명이 붙은 계층 릴리스도 발행한다. 키는 실행마다 새로 만들어 끝나면 삭제하며, 서명 결과물은 커밋하지 않는다. 이후 `feed`가 신뢰 플래그 없이 birth하고 두 증명을 모두 로그에 남긴다.
+- `M2-01`~`M2-03`: 기본 설정에서 미서명 레시피와 미서명 계층을 각각 거부한다. 저장된 `--hierarchy-floor`로 재시작한 뒤에는 이전 head뿐 아니라 같은 버전의 다른 head도 거부하며, 권한과 head를 복구한 새 세션에서만 데이터를 전송한다. 각 거부 사례에서는 거부 사유와 발행된 메시지가 0건인지 확인한다.
 - `--require-attestation`을 지정했을 때 미서명 레시피 거부(종료 코드 1)
 - 증명 플래그를 지정하지 않았을 때 미서명 레시피 거부(종료 코드 1)
 - `--require-attestation --allow-unsigned-recipe`를 지정했을 때 미서명 레시피는 서명된 계층과 함께 주면 통과하고 미서명 계층과 함께 주면 거부(종료 코드 1)되어 두 플래그가 별개로 동작함을 확인
@@ -124,7 +125,7 @@ Muninn은 모든 인스턴스 멤버에서 값만 꺼내지 않고 OPC UA DataVa
 - `--primary-host`: 호스트의 STATE가 online이 되기 전에는 birth 없음, 더 오래된 offline STATE 무시, offline 시 NDEATH 발행, 다시 online이 되면 bdSeq 1인 NBIRTH 발행
 - `--primary-host`로 시작한 세션이 호스트의 STATE를 기다리는 도중 브로커 컨테이너 중지: 세션이 종료 코드 2로 끝나고 "broker connection lost" 로그 출력
 
-Docker Desktop과 비어 있는 호스트 포트 1883이 필요하다.
+실행에는 Docker, Java 17, Maven, Python 3, 비어 있는 호스트 포트 1883, Bifrost 체크아웃(`BIFROST_DIR`, 기본값 `../bifrost`)이 필요하다. 각 사례는 PASS/FAIL/BLOCKED 한 줄을 출력하며, 실행마다 `reports/<run-id>/` 아래에 `summary.json`과 `versions.json`을 남긴다. `.github/workflows/gate.yml`은 고정된 Bifrost 커밋을 기준으로 모든 풀 리퀘스트마다 이 게이트를 실행한다.
 
 ## 솔직한 범위
 
