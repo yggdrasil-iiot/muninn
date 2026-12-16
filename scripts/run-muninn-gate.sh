@@ -29,6 +29,13 @@
 #   ALLOW-RECIPE: --require-attestation --allow-unsigned-recipe -> the unsigned recipe passes with the
 #            signed hierarchy, and is still refused with the unsigned one (exit 1): the two flags are
 #            separate.
+#   ALLOW-HIERARCHY: a signed recipe with the unsigned hierarchy is refused with no flag and passes with
+#            --allow-unsigned-hierarchy; the unsigned recipe is still refused under that flag (M2-01).
+#   FLOOR  : --hierarchy-floor records head version 1, then 2 after a renewal; a later start with the version-1
+#            head attestation is refused as a rollback and leaves the floor file as it was; without a floor
+#            file the same head passes (M2-02).
+#   REVOKED: the recipe publisher's publish grant removed from the policy -> the next start is refused
+#            (exit 1) and the published files are unchanged.
 #   Every other case names --allow-unsigned-recipe and --allow-unsigned-hierarchy, so it does not
 #   depend on Muninn's default for unsigned input.
 #   SESSION: feed --session with --max-cycles: NBIRTH seq 0 bdSeq 0 (byte-identical), NDATA seq
@@ -37,6 +44,9 @@
 #            restarts.
 #   REBIRTH-TAMPER: the registry changes under a live session -> the rebirth is refused, NDEATH,
 #            exit 1, no second NBIRTH.
+#   REBIRTH-REVOKED: the grant removed under a live signed session -> the rebirth is refused, NDEATH,
+#            exit 1, no second NBIRTH.
+#   RESTORED: the grant put back -> a new signed session births and sends NDATA seq 1..3 (M2-03).
 #   WILL   : the session process is killed -> the broker delivers its Will NDEATH bdSeq 0.
 #   HOST   : --primary-host -> no birth until STATE online; an older offline is ignored; offline ->
 #            NDEATH; online again -> NBIRTH with bdSeq 1.
@@ -406,6 +416,97 @@ set -e
 grep -q "\[MUNINN\] refuse" "$WORK/out/allow-recipe-hier.log" || fail "allow-recipe: unsigned hierarchy not refused"
 echo "[GATE] ALLOW-RECIPE OK: unsigned recipe allowed by name; the unsigned hierarchy is still refused"
 
+echo "[GATE] ===== ALLOW-HIERARCHY: --allow-unsigned-hierarchy lifts the hierarchy check only (M2-01) ====="
+set +e
+java -jar "$MUNINN_JAR_WIN" feed "$SREG_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
+  "$MQTT_URL" "$GROUP" "$EDGE" --hierarchy "$MAPPINGS_WIN" hierarchy-line record-line-a > "$WORK/out/default-hier.log" 2>&1
+code=$?
+set -e
+[ "$code" -eq 1 ] || fail "feed (signed recipe, unsigned hierarchy, no flag) returned $code — expected 1"
+grep -q "\[MUNINN\] refuse" "$WORK/out/default-hier.log" || fail "default: unsigned hierarchy not refused"
+set +e
+java -jar "$MUNINN_JAR_WIN" feed "$SREG_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
+  "$MQTT_URL" "$GROUP" "$EDGE" --allow-unsigned-hierarchy \
+  --hierarchy "$MAPPINGS_WIN" hierarchy-line record-line-a > "$WORK/out/allow-hier.log" 2>&1
+code=$?
+set -e
+[ "$code" -eq 0 ] || { cat "$WORK/out/allow-hier.log"; fail "feed (allow-hierarchy, signed recipe) returned $code — expected 0"; }
+grep -q "$REF@$VERSION attested by alice" "$WORK/out/allow-hier.log" || fail "allow-hierarchy: signed recipe not logged as attested"
+set +e
+java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
+  "$MQTT_URL" "$GROUP" "$EDGE" --allow-unsigned-hierarchy \
+  --hierarchy "$MAPPINGS_WIN" hierarchy-line record-line-a > "$WORK/out/allow-hier-recipe.log" 2>&1
+code=$?
+set -e
+[ "$code" -eq 1 ] || fail "feed (allow-hierarchy, unsigned recipe) returned $code — expected 1"
+grep -q "\[MUNINN\] refuse" "$WORK/out/allow-hier-recipe.log" || fail "allow-hierarchy: unsigned recipe not refused"
+echo "[GATE] ALLOW-HIERARCHY OK: unsigned hierarchy refused by default, allowed by name; the unsigned recipe is still refused"
+
+# ---------------------------------------------------------------------------
+# M2-02: the head floor is a file that outlives the process. Head version 1 is trusted and recorded, a renewal
+# signs head version 2, and after a restart the version-1 attestation is refused as a rollback. The same rollback
+# without a floor file passes, so the refusal comes from the floor.
+echo "[GATE] ===== FLOOR: head floor kept across restarts refuses a rolled-back head (M2-02) ====="
+FLOOR="$WORK/floor/head-floor.json"
+rm -rf "$WORK/floor" "$WORK/head-v1"
+mkdir -p "$WORK/head-v1"
+FLOOR_WIN="$(cygpath -m "$(pwd)/$FLOOR")"
+HEAD_ATT="$SREG/mappings/head-attestations/hierarchy-line.dsse.json"
+cp "$HEAD_ATT" "$WORK/head-v1/"
+floor_feed() {  # $1=log name; returns the feed's exit code in $code
+  set +e
+  java -jar "$MUNINN_JAR_WIN" feed "$SREG_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
+    "$MQTT_URL" "$GROUP" "$EDGE" --hierarchy "$SREG_WIN/mappings" hierarchy-line record-line-a "$@" \
+    > "$WORK/out/$LOGNAME.log" 2>&1
+  code=$?
+  set -e
+}
+LOGNAME=floor-v1; floor_feed --hierarchy-floor "$FLOOR_WIN"
+[ "$code" -eq 0 ] || { cat "$WORK/out/floor-v1.log"; fail "floor: head version 1 returned $code — expected 0"; }
+grep -q '"headVersion" : 1' "$FLOOR" || { cat "$FLOOR"; fail "floor: head version 1 not recorded"; }
+java -jar "$GATES_JAR_WIN" mapping sign-head "$SREG_WIN" hierarchy-line "${SIGNERS[@]}" >/dev/null \
+  || fail "floor: mapping sign-head (renew to head version 2) failed"
+cp "$HEAD_ATT" "$WORK/head-v2.dsse.json"
+LOGNAME=floor-v2; floor_feed --hierarchy-floor "$FLOOR_WIN"
+[ "$code" -eq 0 ] || { cat "$WORK/out/floor-v2.log"; fail "floor: head version 2 returned $code — expected 0"; }
+grep -q "head version 2 attested" "$WORK/out/floor-v2.log" || fail "floor: head version 2 not logged"
+grep -q '"headVersion" : 2' "$FLOOR" || { cat "$FLOOR"; fail "floor: head version 2 not recorded"; }
+cp "$FLOOR" "$WORK/floor-after-v2.json"
+cp "$WORK/head-v1/hierarchy-line.dsse.json" "$HEAD_ATT"
+LOGNAME=floor-rollback; floor_feed --hierarchy-floor "$FLOOR_WIN"
+[ "$code" -eq 1 ] || fail "floor: rolled-back head version 1 returned $code — expected 1"
+grep -q "head rollback: hierarchy-line head version 1 is below version 2" "$WORK/out/floor-rollback.log" \
+  || { cat "$WORK/out/floor-rollback.log"; fail "floor: rollback refusal not logged"; }
+cmp -s "$FLOOR" "$WORK/floor-after-v2.json" || fail "floor: the refused rollback changed the floor file"
+LOGNAME=floor-none; floor_feed
+[ "$code" -eq 0 ] || { cat "$WORK/out/floor-none.log"; fail "floor: head version 1 without a floor returned $code — expected 0 (control)"; }
+cp "$WORK/head-v2.dsse.json" "$HEAD_ATT"
+echo "[GATE] FLOOR OK: version 1 then 2 recorded; after restart version 1 refused as rollback; without a floor it passes"
+
+# ---------------------------------------------------------------------------
+# Muninn checks the publisher's grant when it verifies a recipe: at start and at every rebirth (M2, "권한 철회"
+# table). Removing the grant refuses the next start and the next rebirth; restoring it lets a new session birth.
+echo "[GATE] ===== REVOKED: publish grant removed -> next start refused (exit 1) ====="
+POLICY="$SREG/identity/activation-policy.json"
+cp "$POLICY" "$WORK/policy-granted.json"
+cat > "$WORK/policy-revoked.json" <<'JSON'
+{"version":"1","default":"deny","rules":[
+ {"id":"publish-hierarchy","principal":"proposer","action":"publish","target":"mapping-publication","kind":"mapping-release","ref":"hierarchy-line"},
+ {"id":"approve-hierarchy","principal":"approver","action":"approve","target":"mapping-publication","kind":"mapping-release","ref":"hierarchy-line"}]}
+JSON
+cp "$WORK/policy-revoked.json" "$POLICY"
+RECIPE_SUM_BEFORE="$(sha256sum "$SREG/recipe/$REF/$VERSION/"* | sha256sum)"
+set +e
+java -jar "$MUNINN_JAR_WIN" feed "$SREG_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
+  "$MQTT_URL" "$GROUP" "$EDGE" --hierarchy "$SREG_WIN/mappings" hierarchy-line record-line-a > "$WORK/out/revoked.log" 2>&1
+code=$?
+set -e
+[ "$code" -eq 1 ] || fail "feed (revoked) returned $code — expected 1"
+grep -q "\[MUNINN\] refuse" "$WORK/out/revoked.log" || fail "revoked: no refusal logged"
+[ "$(sha256sum "$SREG/recipe/$REF/$VERSION/"* | sha256sum)" = "$RECIPE_SUM_BEFORE" ] || fail "revoked: the published recipe files changed"
+cp "$WORK/policy-granted.json" "$POLICY"
+echo "[GATE] REVOKED OK: start refused with the grant removed; published files unchanged"
+
 # ---------------------------------------------------------------------------
 # Session cases (feed --session). The observer logs one '[OBSERVE] <type> seq=.. bdSeq=..' line per
 # message; each case starts its own observer and kills it afterwards.
@@ -492,6 +593,44 @@ set +e; wait "$FEED_JOB"; code=$?; set -e
 grep -q "\[MUNINN\] refuse" "$WORK/out/feed.log" || fail "rebirth-tamper: no refusal logged"
 kill_by_mainclass "muninn.jar observe"
 echo "[GATE] REBIRTH-TAMPER OK: rebirth refused, NDEATH bdSeq 0, exit 1"
+
+# ---------------------------------------------------------------------------
+echo "[GATE] ===== REBIRTH-REVOKED: publish grant removed under a live session -> rebirth refused (M2) ====="
+signed_session() {  # $@=extra flags; signed recipe, no allow flag; runs in the background, sets FEED_JOB
+  java -jar "$MUNINN_JAR_WIN" feed "$SREG_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
+    "$MQTT_URL" "$GROUP" "$EDGE" "$@" > "$WORK/out/feed.log" 2>&1 &
+  FEED_JOB=$!
+}
+start_session_observer rebirth-revoked
+signed_session --session 300
+wait_log "^\[OBSERVE\] NDATA seq=2$" "rebirth-revoked: session never reached NDATA seq=2"
+cp "$WORK/policy-revoked.json" "$POLICY"
+host rebirth "$GROUP" "$EDGE"
+wait_log "^\[OBSERVE\] NDEATH bdSeq=0$" "rebirth-revoked: no NDEATH after the refused rebirth"
+set +e; wait "$FEED_JOB"; code=$?; set -e
+[ "$code" -eq 1 ] || fail "rebirth-revoked: session returned $code — expected 1"
+[ "$(count_log '^\[OBSERVE\] NBIRTH')" -eq 1 ] || fail "rebirth-revoked: a second NBIRTH was published"
+grep -q "\[MUNINN\] refuse" "$WORK/out/feed.log" || fail "rebirth-revoked: no refusal logged"
+cp "$WORK/out/feed.log" "$WORK/out/rebirth-revoked-feed.log"
+kill_by_mainclass "muninn.jar observe"
+echo "[GATE] REBIRTH-REVOKED OK: rebirth refused with the grant removed, NDEATH, exit 1, one NBIRTH"
+
+echo "[GATE] ===== RESTORED: grant restored -> a new session births and sends data again (M2-03) ====="
+cp "$WORK/policy-granted.json" "$POLICY"
+start_session_observer restored
+set +e
+java -jar "$MUNINN_JAR_WIN" feed "$SREG_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
+  "$MQTT_URL" "$GROUP" "$EDGE" --session 300 --max-cycles 3 > "$WORK/out/restored.log" 2>&1
+code=$?
+set -e
+[ "$code" -eq 0 ] || { cat "$WORK/out/restored.log"; fail "restored: session returned $code — expected 0"; }
+wait_log "^\[OBSERVE\] NDEATH bdSeq=0$" "restored: no NDEATH after the last cycle"
+grep -q "$REF@$VERSION attested by alice" "$WORK/out/restored.log" || fail "restored: recipe not logged as attested by alice"
+[ "$(count_log '^\[OBSERVE\] NBIRTH seq=0 bdSeq=0$')" -eq 1 ] || fail "restored: expected one NBIRTH"
+for n in 1 2 3; do grep -q "^\[OBSERVE\] NDATA seq=$n$" "$OBS_LOG" || fail "restored: no NDATA seq=$n"; done
+[ "$(count_log '^\[OBSERVE\] NDATA')" -eq 3 ] || fail "restored: expected exactly 3 NDATA"
+kill_by_mainclass "muninn.jar observe"
+echo "[GATE] RESTORED OK: with the grant restored a new session births and sends NDATA seq 1..3"
 
 # ---------------------------------------------------------------------------
 echo "[GATE] ===== WILL: session killed without NDEATH -> broker delivers the Will NDEATH ====="
