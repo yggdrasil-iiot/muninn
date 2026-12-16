@@ -6,6 +6,9 @@ import java.util.List;
 import org.eclipse.milo.opcua.sdk.client.OpcUaClient;
 import org.eclipse.milo.opcua.stack.core.AttributeId;
 import org.eclipse.milo.opcua.stack.core.NamespaceTable;
+import org.eclipse.milo.opcua.stack.core.OpcUaDataType;
+import org.eclipse.milo.opcua.stack.core.StatusCodes;
+import org.eclipse.milo.opcua.stack.core.UaException;
 import org.eclipse.milo.opcua.stack.core.types.builtin.DataValue;
 import org.eclipse.milo.opcua.stack.core.types.builtin.DateTime;
 import org.eclipse.milo.opcua.stack.core.types.builtin.NodeId;
@@ -70,15 +73,82 @@ public final class OpcUaInstanceBrowser {
             NodeId memberNode = r.getNodeId().toNodeId(nt).orElse(null);
             if (memberNode == null) continue;
 
-            int dataTypeId = readDataTypeId(client, memberNode);
-            MetricDataType type = UaMetricTypes.of(dataTypeId); // CF-V
-            DataValue dv = client.readValue(0.0, TimestampsToReturn.Both, memberNode);
-
-            samples.add(new SampledMember(name, type, dv.getValue().getValue(),
-                    dv.getStatusCode() != null ? dv.getStatusCode().getValue() : 0L,
-                    epochMillis(dv.getSourceTime()), epochMillis(dv.getServerTime())));
+            samples.add(readMember(name,
+                    () -> readDataType(client, memberNode),
+                    () -> client.readValue(0.0, TimestampsToReturn.Both, memberNode)));
         }
         return samples;
+    }
+
+    /** One OPC-UA read the browser makes; the seam the reason mapping is tested through. */
+    @FunctionalInterface
+    interface Read {
+        DataValue read() throws Exception;
+    }
+
+    /**
+     * One member's sample from its DataType attribute read and its Value read (Q-wire v1).
+     * Nothing is synthesised: a reading that cannot be used becomes an explicit missing reading
+     * with its reason and whatever status and timestamps arrived, checked in the order of the
+     * contract's table:
+     * <ul>
+     *   <li>{@code read-timeout}: a read raised a {@code Bad_Timeout} UaException. Muninn sets no
+     *       read time limit of its own; this is the Milo client's request timeout;</li>
+     *   <li>{@code read-failed}: a read raised any other error, or returned no DataValue (for the
+     *       DataType attribute, also a DataValue without a value: no declared type was read);</li>
+     *   <li>{@code status-absent}: the value DataValue has no StatusCode object;</li>
+     *   <li>{@code value-absent}: the value DataValue has no value (for example, a Bad read);</li>
+     *   <li>{@code type-mismatch}: the value's class is not the backing class of the member's
+     *       DataType attribute.</li>
+     * </ul>
+     * When the DataType attribute could not be read, the missing reading has no type; egress
+     * declares it from the governed definition. A DataType that Muninn does not map still throws
+     * (CF-V, never guess), as before.
+     */
+    static SampledMember readMember(String name, Read dataTypeRead, Read valueRead) {
+        DataValue dtDv;
+        try {
+            dtDv = dataTypeRead.read();
+        } catch (Exception e) {
+            return SampledMember.missing(name, null, failureReason(e), null, null, null);
+        }
+        if (dtDv == null || dtDv.getValue() == null || dtDv.getValue().getValue() == null) {
+            return SampledMember.missing(name, null, SampledMember.READ_FAILED, null, null, null);
+        }
+        NodeId dtNode = (NodeId) dtDv.getValue().getValue();
+        int dataTypeId = ((UInteger) dtNode.getIdentifier()).intValue();
+        MetricDataType type = UaMetricTypes.of(dataTypeId); // CF-V
+
+        DataValue dv;
+        try {
+            dv = valueRead.read();
+        } catch (Exception e) {
+            return SampledMember.missing(name, type, failureReason(e), null, null, null);
+        }
+        if (dv == null) {
+            return SampledMember.missing(name, type, SampledMember.READ_FAILED, null, null, null);
+        }
+        Long status = dv.getStatusCode() != null ? dv.getStatusCode().getValue() : null;
+        Long source = epochMillis(dv.getSourceTime());
+        Long server = epochMillis(dv.getServerTime());
+        if (status == null) {
+            return SampledMember.missing(name, type, SampledMember.STATUS_ABSENT, null, source, server);
+        }
+        Object value = dv.getValue() != null ? dv.getValue().getValue() : null;
+        if (value == null) {
+            return SampledMember.missing(name, type, SampledMember.VALUE_ABSENT, status, source, server);
+        }
+        if (!OpcUaDataType.getBackingClass(dataTypeId).isInstance(value)) {
+            return SampledMember.missing(name, type, SampledMember.TYPE_MISMATCH, status, source, server);
+        }
+        return new SampledMember(name, type, value, status, source, server);
+    }
+
+    /** {@code read-timeout} for a {@code Bad_Timeout} anywhere in the cause chain, else {@code read-failed}. */
+    static String failureReason(Exception e) {
+        return UaException.extractStatusCode(e)
+                .filter(s -> s.getValue() == StatusCodes.Bad_Timeout)
+                .isPresent() ? SampledMember.READ_TIMEOUT : SampledMember.READ_FAILED;
     }
 
     /** A DataValue timestamp in epoch milliseconds; {@code null} when the server returned none. */
@@ -86,14 +156,13 @@ public final class OpcUaInstanceBrowser {
         return t == null || t.isNull() ? null : t.getJavaTime();
     }
 
-    /** Read the member's DataType attribute → numeric NodeId identifier. */
-    private static int readDataTypeId(OpcUaClient client, NodeId memberNode) throws Exception {
+    /** Read the member's DataType attribute; {@code null} when the response carries no result. */
+    private static DataValue readDataType(OpcUaClient client, NodeId memberNode) throws Exception {
         ReadValueId rvid = new ReadValueId(
                 memberNode, AttributeId.DataType.uid(), null, QualifiedName.NULL_VALUE);
         var resp = client.read(0.0, TimestampsToReturn.Neither, List.of(rvid));
-        DataValue dtDv = resp.getResults()[0];
-        NodeId dtNode = (NodeId) dtDv.getValue().getValue();
-        return ((UInteger) dtNode.getIdentifier()).intValue();
+        DataValue[] results = resp.getResults();
+        return results != null && results.length > 0 ? results[0] : null;
     }
 
     private static ReferenceDescription[] safeRefs(BrowseResult res) {

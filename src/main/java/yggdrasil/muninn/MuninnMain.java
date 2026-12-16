@@ -198,9 +198,11 @@ public final class MuninnMain {
                 .map(s -> bogus != null && bogus.equals(s.name())
                         ? s.withType(MetricDataType.String)
                         : s)
+                .map(s -> EgressValidator.declared(s, def))
                 .toList();
 
-        // 6. Egress-validate; drop + log non-conformant samples.
+        // 6. Egress-validate; drop + log non-conformant samples. A missing reading whose name and
+        //    datatype match the definition is conformant and is kept (Q-wire v1, W6).
         List<SampledMember> ok = injected.stream()
                 .filter(s -> EgressValidator.conformant(s, def))
                 .toList();
