@@ -187,6 +187,9 @@ public final class EdgeSession {
             transport.subscribe(stateTopic(primaryHost));
         }
         born = false;
+        // Printed once the broker accepted the connection and both subscriptions, so a watcher can tell
+        // "connected and waiting" apart from "still connecting".
+        System.out.println("[MUNINN] broker connected");
     }
 
     /** Complete birth sequence after re-verifying; on refusal publishes NDEATH and ends. */

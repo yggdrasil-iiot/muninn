@@ -1031,8 +1031,10 @@ pass "birth waited for online; stale offline ignored; offline -> NDEATH 0; onlin
 case_start BROKER-LOSS "broker stops while the session waits for its host -> exit 2"
 session_feed "$REGISTRY_WIN" --session 300 --primary-host "gate-absent-host-$$-$RANDOM"
 t=0
-until grep -q "\[MUNINN\] session up" "$WORK/out/feed.log" 2>/dev/null; do
-  sleep 0.5; t=$((t + 1)); [ "$t" -lt 40 ] || fail "broker-loss: session never came up"
+# Wait for "broker connected" (printed after the connect and subscriptions), not "session up" (printed
+# before them): stopping the broker during the connect fails the connect instead of the waiting session.
+until grep -q "\[MUNINN\] broker connected" "$WORK/out/feed.log" 2>/dev/null; do
+  sleep 0.5; t=$((t + 1)); [ "$t" -lt 40 ] || fail "broker-loss: session never connected"
 done
 docker compose -f "$COMPOSE_WIN" stop hivemq-ce >/dev/null 2>&1 || fail "broker-loss: could not stop the broker"
 set +e; wait "$FEED_JOB"; code=$?; set -e
