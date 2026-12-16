@@ -1,3 +1,4 @@
 target/
 build/
 dependency-reduced-pom.xml
+reports/

@@ -1,5 +1,5 @@
 # run-muninn-gate.sh needs a live MQTT broker, so it is not run here; a red badge should mean
-# a regression, not a container that did not come up. Run it locally.
+# a regression, not a container that did not come up. gate.yml runs it.
 name: CI
 
 on:

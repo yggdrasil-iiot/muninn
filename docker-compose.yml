@@ -1,6 +1,7 @@
 services:
   hivemq-ce:
-    image: hivemq/hivemq-ce:latest
+    # HiveMQ CE 2026.5 pinned by digest, the image Bifrost's docker-compose.yml pins.
+    image: hivemq/hivemq-ce@sha256:bac6d4d1d815bffe4bc9a7fca8d06ea12b32d34f84ef2f1851ff4548560ee67b
     container_name: muninn-hivemq-ce
     ports:
       - "1883:1883"
