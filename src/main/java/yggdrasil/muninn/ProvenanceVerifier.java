@@ -1,5 +1,6 @@
 package yggdrasil.muninn;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
@@ -18,6 +19,10 @@ import java.nio.file.Path;
  * publisher attestation ({@code manifest.dsse.json}) is present it is checked too, and a
  * failure refuses; with {@code requireAttestation} an unsigned publication is refused.
  * See {@link PublisherAttestation} for what that check covers.
+ *
+ * <p>Muninn births UDT definitions only. A verified publication whose canonical is any other document
+ * (a setpoint recipe, a mapping document) is refused, after the hash and attestation checks: see
+ * {@link #notUdt}.
  */
 public final class ProvenanceVerifier {
 
@@ -65,6 +70,66 @@ public final class ProvenanceVerifier {
             throw new ProvenanceException("attestation refused: " + ref + "@" + version
                     + " is an unsigned publication (no " + PublisherAttestation.FILE + ")");
         }
+        String notUdt = notUdt(bytes, ref, version);
+        if (notUdt != null) {
+            throw new ProvenanceException("definition refused: " + ref + "@" + version + " ("
+                    + (publisher == null ? "unsigned" : "attested by " + publisher) + ") is not a UDT definition: "
+                    + notUdt);
+        }
         return new VerifiedDefinition(bytes, m, publisher);
+    }
+
+    /**
+     * Why {@code bytes} are not the UDT definition {@code ref@version}, or {@code null} when they are.
+     *
+     * <p>The manifest cannot tell: Bifrost publishes every canonical under the manifest kind its publisher
+     * names, {@code recipe-setpoints} by default, and a UDT is published under that default too. So the
+     * document says what it is. A UDT definition is Bifrost's {@code UdtDefinition} record: a JSON object
+     * with {@code templateRef}, {@code version}, {@code members} (each with a {@code name} and a
+     * {@code type}), {@code params} and {@code conformsTo}, and no {@code kind} field, which Bifrost's
+     * mapping documents carry. Bifrost's own recipe check refuses a canonical that is not a MasterSpec naming
+     * the requested ref and version; this is the same check for a UDT. Unknown fields are allowed, as in
+     * {@link DefinitionJson}.
+     */
+    static String notUdt(byte[] bytes, String ref, String version) {
+        JsonNode d;
+        try {
+            d = MAPPER.readTree(bytes);
+        } catch (IOException e) {
+            return "not JSON";
+        }
+        if (d == null || !d.isObject()) {
+            return "not a JSON object";
+        }
+        if (d.has("kind")) {
+            return "it carries kind '" + d.path("kind").asText() + "'";
+        }
+        JsonNode templateRef = d.path("templateRef");
+        if (!templateRef.isTextual() || templateRef.asText().isBlank()) {
+            return "no templateRef" + (d.path("specRef").isTextual()
+                    ? "; it names specRef '" + d.path("specRef").asText() + "', as a setpoint spec does" : "");
+        }
+        if (!ref.equals(templateRef.asText())) {
+            return "templateRef '" + templateRef.asText() + "', expected '" + ref + "'";
+        }
+        if (!d.path("version").isTextual() || !version.equals(d.path("version").asText())) {
+            return "version '" + d.path("version").asText() + "', expected '" + version + "'";
+        }
+        JsonNode members = d.path("members");
+        if (!members.isArray()) {
+            return "no members array";
+        }
+        for (int i = 0; i < members.size(); i++) {
+            JsonNode member = members.get(i);
+            if (!member.path("name").isTextual() || member.path("name").asText().isBlank()
+                    || !member.path("type").isTextual() || member.path("type").asText().isBlank()) {
+                return "member " + i + " has no name or no type";
+            }
+        }
+        JsonNode params = d.path("params");
+        if (!params.isMissingNode() && !params.isNull() && !params.isArray()) {
+            return "params is not an array";
+        }
+        return null;
     }
 }

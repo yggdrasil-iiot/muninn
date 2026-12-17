@@ -102,12 +102,17 @@ class PublisherAttestationTest {
 
     /** A signed publication by "publisher", with its key registered and publish granted. Returns the version directory. */
     private static Path signedPublication(Path registry, KeyPair kp) throws Exception {
+        return signedPublication(registry, kp, CANONICAL);
+    }
+
+    /** The same signed publication with {@code canonical} as its canonical bytes (ref Line1-Mixer, 1.0.0). */
+    static Path signedPublication(Path registry, KeyPair kp, byte[] canonical) throws Exception {
         Path d = dir(registry);
-        byte[] m = manifest(Sha256.hex(CANONICAL));
-        Files.write(d.resolve("recipe-setpoints.yaml"), CANONICAL);
+        byte[] m = manifest(Sha256.hex(canonical));
+        Files.write(d.resolve("recipe-setpoints.yaml"), canonical);
         Files.write(d.resolve("manifest.json"), m);
         Files.write(d.resolve("manifest.dsse.json"),
-                envelope(statement(CANONICAL, m, "publisher", REF, COMMIT), PublisherAttestation.IN_TOTO, kp, "publisher"));
+                envelope(statement(canonical, m, "publisher", REF, COMMIT), PublisherAttestation.IN_TOTO, kp, "publisher"));
         register(registry, "publisher", kp);
         grantPublish(registry, "publisher");
         return d;

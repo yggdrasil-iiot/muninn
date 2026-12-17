@@ -36,8 +36,8 @@
 # Muninn births, so the gate adds to a copy of that registry, with Bifrost's own CLI: the UDT
 # Line1-Mixer@1.0.0 signed by b2-publisher, and a hierarchy release signed by a proposer and an approver
 # (two keys made per run). Keys stay under build/gate and are deleted on exit; nothing signed is committed.
-#   B2-01/bifrost-recipe   : Muninn verifies Bifrost's positive publication unchanged (publisher b2-publisher).
-#                            The broker URL is a closed port, so the setpoint spec is never birthed.
+#   B2-01/bifrost-recipe   : Bifrost's positive publication unchanged: its attestation by b2-publisher verifies,
+#                            then Muninn refuses it because a setpoint spec is not a UDT definition (0 messages).
 #   B2-01/start            : default settings (no trust flag), signed UDT + signed hierarchy -> NBIRTH
 #                            byte-identical, DDATA on the device, publisher b2-publisher.
 #   B2-01/nc-*             : Bifrost's tamper-body, tamper-manifest, tamper-attestation and revoked
@@ -95,7 +95,6 @@ ENDPOINT="opc.tcp://localhost:48400"
 NS_URI="urn:bifrost:opcua:sim"
 INSTANCE="Line1/Mixer1"
 MQTT_URL="tcp://localhost:1883"
-CLOSED_MQTT_URL="tcp://127.0.0.1:9"
 # A group of this run only: the 0-message checks count every message under spBv1.0/<group>/#, so another
 # publisher on the same broker must not share it.
 GROUP="${GATE_GROUP:-Bifrost:Line1-gate-$$}"
@@ -635,7 +634,7 @@ feed_to() {  # $1=log file  $2=registry  $3=ref  $@=flags; one-shot feed, sets $
   local log="$1" reg="$2" ref="$3"; shift 3
   set +e
   java -jar "$MUNINN_JAR_WIN" feed "$reg" "$ref" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-    "${FEED_MQTT_URL:-$MQTT_URL}" "$GROUP" "$EDGE" "$@" >"$log" 2>&1
+    "$MQTT_URL" "$GROUP" "$EDGE" "$@" >"$log" 2>&1
   code=$?
   set -e
 }
@@ -661,19 +660,15 @@ expect_published() {  # $1=label  $2=message count before the start; the start m
 }
 
 # ---------------------------------------------------------------------------
-# B2-01: Muninn reads Bifrost's own B2 publication. Verification runs before any connect; the broker URL
-# is a closed port, so the run stops at the connection (exit 2) after the verdict and births nothing.
-case_start B2-01/bifrost-recipe "Bifrost's positive $B2_REF@$VERSION verified unchanged, publisher $B2_PUBLISHER, no refusal"
-case_inputs "$B2_POS"
-FEED_MQTT_URL="$CLOSED_MQTT_URL" feed_to "$WORK/out/b2-bifrost-recipe.log" "$(cygpath -m "$(pwd)/$B2_POS")" "$B2_REF"
-grep -q "\[MUNINN\] refuse" "$WORK/out/b2-bifrost-recipe.log" && { cat "$WORK/out/b2-bifrost-recipe.log"; fail "Muninn refused Bifrost's positive publication"; }
-grep -q "^\[MUNINN\] $B2_REF@$VERSION attested by $B2_PUBLISHER" "$WORK/out/b2-bifrost-recipe.log" \
-  || { cat "$WORK/out/b2-bifrost-recipe.log"; fail "verification did not name publisher $B2_PUBLISHER"; }
-[ "$code" -eq 2 ] || fail "exit $code, expected 2 (stopped at the closed broker port after verification)"
-pass "attested by $B2_PUBLISHER (= b2-summary publisher); stopped at the closed broker port, exit 2"
-
+# B2-01: Muninn reads Bifrost's own B2 publication. Its signed recipe is a setpoint spec: the attestation
+# verifies (the refusal names b2-publisher) and Muninn then refuses it as not a UDT, before any connect.
 start_session_observer b2-nc
 WIN_BEFORE="$(msg_count)"
+case_start B2-01/bifrost-recipe "Bifrost's positive $B2_REF@$VERSION, attested by $B2_PUBLISHER, refused as not a UDT definition; 0 messages"
+case_inputs "$B2_POS"
+expect_refused "definition refused: $B2_REF@$VERSION \\(attested by $B2_PUBLISHER\\) is not a UDT definition: no templateRef" \
+  "$(cygpath -m "$(pwd)/$B2_POS")" "$B2_REF"
+pass "$REFUSAL"
 for v in "tamper-body|provenance mismatch" "tamper-manifest|provenance mismatch" \
          "tamper-attestation|attestation refused: no signature verifies for publisher '$B2_PUBLISHER'" \
          "revoked|attestation refused: policy does not grant '$B2_PUBLISHER' publish on recipe-setpoints $B2_REF"; do

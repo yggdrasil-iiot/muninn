@@ -135,7 +135,8 @@ public final class MuninnMain {
         boolean requireRecipe = trust.recipe();
         boolean requireHierarchy = trust.hierarchy();
 
-        // 1. Provenance gate — refuse BEFORE any MQTT/OPC connect (CF-P2).
+        // 1. Provenance gate — refuse BEFORE any MQTT/OPC connect (CF-P2). A verified document that is not a
+        //    UDT definition is refused here too.
         VerifiedDefinition v = null;
         try {
             v = ProvenanceVerifier.verify(Path.of(registryDir), ref, version, requireRecipe);
@@ -244,17 +245,8 @@ public final class MuninnMain {
             String opcEndpoint, String nsUri, String instanceNodeIdent, String mqttUrl, String group,
             String edge, String injectBogus, long periodMs, int maxCycles, String primaryHost,
             boolean requireRecipe, boolean requireHierarchy) throws Exception {
-        EdgeSession.Verifier verifier = () -> {
-            VerifiedDefinition v = ProvenanceVerifier.verify(Path.of(registryDir), ref, version, requireRecipe);
-            String device = hierarchy == null ? null
-                    : HierarchyLocator.locate(Path.of(hierarchy[0]), hierarchy[1], hierarchy[2], requireHierarchy,
-                            floor, Instant.now()).device();
-            try {
-                return new EdgeSession.Birth(v.bytes(), DefinitionJson.fromBytes(v.bytes()), device);
-            } catch (Exception e) {
-                throw new ProvenanceException("governed definition does not parse", e);
-            }
-        };
+        EdgeSession.Verifier verifier = birthVerifier(Path.of(registryDir), ref, version, hierarchy, floor,
+                requireRecipe, requireHierarchy);
         OpcUaClient c = OpcUaClient.create(opcEndpoint);
         c.connect();
         EdgeSession.Sampler sampler = () -> OpcUaInstanceBrowser.sample(c, nsUri, instanceNodeIdent).stream()
@@ -285,6 +277,25 @@ public final class MuninnMain {
             // The hook asked for this stop; the JVM is exiting anyway.
         }
         return code;
+    }
+
+    /**
+     * The session's check at every (re)birth: the definition first, then the hierarchy. A refused definition
+     * (bad provenance, or not a UDT) stops here, before the hierarchy is read or its floor file written.
+     */
+    static EdgeSession.Verifier birthVerifier(Path registryDir, String ref, String version, String[] hierarchy,
+            Path floor, boolean requireRecipe, boolean requireHierarchy) {
+        return () -> {
+            VerifiedDefinition v = ProvenanceVerifier.verify(registryDir, ref, version, requireRecipe);
+            String device = hierarchy == null ? null
+                    : HierarchyLocator.locate(Path.of(hierarchy[0]), hierarchy[1], hierarchy[2], requireHierarchy,
+                            floor, Instant.now()).device();
+            try {
+                return new EdgeSession.Birth(v.bytes(), DefinitionJson.fromBytes(v.bytes()), device);
+            } catch (Exception e) {
+                throw new ProvenanceException("governed definition does not parse", e);
+            }
+        };
     }
 
     /**
