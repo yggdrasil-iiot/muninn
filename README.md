@@ -111,7 +111,7 @@ Muninn은 모든 인스턴스 멤버에서 값만 꺼내지 않고 OPC UA DataVa
 - 변조된 레지스트리 거부(종료 코드 1)
 - Bifrost가 발행한 매핑 릴리스(Bifrost 자체 합성 플랜트로 `src/test/resources/bifrost-mappings`에 커밋됨)에 `--hierarchy`를 적용했을 때 NBIRTH는 바이트 단위로 동일하게 유지되고, 모든 멤버가 디바이스 `synthetic-site:record-line-a`의 DDATA로 도착
 - 그 릴리스의 계층 파일 사본에서 1바이트를 바꾼 경우 거부(종료 코드 1)
-- 게이트는 Bifrost의 `scripts/make-b2-fixtures.sh`가 만든 서명 시험 자료(신뢰 앵커, 정책, 발행자 `b2-publisher`) 사본을 사용한다. 그 위에서 Bifrost 자체 CLI로 `b2-publisher`가 서명한 UDT를 발행하고, 승인 증명과 head 증명이 붙은 계층 릴리스도 발행한다. 키는 실행마다 새로 만들어 끝나면 삭제하며, 서명 결과물은 커밋하지 않는다. 이후 `feed`가 신뢰 플래그 없이 birth하고 두 증명을 모두 로그에 남긴다.
+- 게이트는 Bifrost의 `scripts/make-b2-fixtures.sh`가 만든 서명 시험 자료를 그 안의 `muninn/` 레지스트리까지 그대로 사용한다. 여기에는 `b2-publisher`가 서명한 UDT, `proposer`와 `approver`의 승인 증명과 head 증명이 붙은 계층 릴리스, 그리고 `head-v2`, `other-head`, 변조·폐기 변형이 들어 있다. 게이트는 개인 키를 보관하지 않고 서명도 하지 않는다. `feed`는 신뢰 플래그 없이 birth하고 두 증명을 모두 로그에 남긴다. Muninn은 `muninn/`의 변조·폐기 변형 다섯 종을 각각 고유한 사유로 거부한다.
 - `M2-01`~`M2-03`: 기본 설정에서 미서명 레시피와 미서명 계층을 각각 거부한다. 저장된 `--hierarchy-floor`로 재시작한 뒤에는 이전 head뿐 아니라 같은 버전의 다른 head도 거부하며, 권한과 head를 복구한 새 세션에서만 데이터를 전송한다. 각 거부 사례에서는 거부 사유와 발행된 메시지가 0건인지 확인한다.
 - `--require-attestation`을 지정했을 때 미서명 레시피 거부(종료 코드 1)
 - 증명 플래그를 지정하지 않았을 때 미서명 레시피 거부(종료 코드 1)

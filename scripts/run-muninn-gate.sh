@@ -8,7 +8,7 @@
 # This exercises separately-built artifacts with ZERO shared code:
 #   target/muninn.jar                                — feeder + observer (this repo)
 #   $BIFROST_DIR/sim/target/bifrost-sim.jar          — the embedded OPC-UA MixerType server + Line1/Mixer1
-#   $BIFROST_DIR/gates/target/bifrost-gates.jar      — bifrost's provenance and mapping publisher
+#   $BIFROST_DIR/gates/target/bifrost-gates.jar      — bifrost's provenance publisher (the unsigned registry)
 #   $BIFROST_DIR/scripts/make-b2-fixtures.sh         — bifrost's signed B2 test material (run as a black box)
 #   docker-compose.yml (hivemq-ce)                   — the MQTT broker
 #
@@ -30,18 +30,21 @@
 #            byte-identical and moves the members to DDATA on device synthetic-site:record-line-a.
 #   HIER-TAMPER: one changed byte in a COPY of that release's hierarchy file -> REFUSE (exit 1).
 #
-# Signed input (E03: B2-01 Muninn start, M2-01..03). The signed material comes from Bifrost's own
-# scripts/make-b2-fixtures.sh: its trust anchor, policy, publisher b2-publisher and its signed recipe
-# mix-recipe@1.0.0 with the tamper and revoked variants. That recipe is a setpoint spec, not the UDT
-# Muninn births, so the gate adds to a copy of that registry, with Bifrost's own CLI: the UDT
-# Line1-Mixer@1.0.0 signed by b2-publisher, and a hierarchy release signed by a proposer and an approver
-# (two keys made per run). Keys stay under build/gate and are deleted on exit; nothing signed is committed.
+# Signed input (E03: B2-01 Muninn start, M2-01..03). All signed material comes from Bifrost's own
+# scripts/make-b2-fixtures.sh, used unchanged: its trust anchor, policy, publisher b2-publisher and its
+# signed recipe mix-recipe@1.0.0 with the tamper and revoked variants, and under muninn/ the registry
+# Muninn births from: the UDT Line1-Mixer@1.0.0 signed by b2-publisher and release 1.0.0 of the
+# hierarchy-line stream signed by proposer and approver (head version 1), with its head-v2, other-head,
+# tamper and revoked variants. The gate holds no private key and signs nothing; nothing signed is committed.
 #   B2-01/bifrost-recipe   : Bifrost's positive publication unchanged: its attestation by b2-publisher verifies,
 #                            then Muninn refuses it because a setpoint spec is not a UDT definition (0 messages).
 #   B2-01/start            : default settings (no trust flag), signed UDT + signed hierarchy -> NBIRTH
 #                            byte-identical, DDATA on the device, publisher b2-publisher.
 #   B2-01/nc-*             : Bifrost's tamper-body, tamper-manifest, tamper-attestation and revoked
-#                            variants are refused for their own reason (negative controls).
+#                            variants, and its muninn/ tamper-udt-body, revoked-udt, tamper-hierarchy,
+#                            tamper-head-attestation and revoked-hierarchy variants, are refused for their
+#                            own reason (negative controls; each is one change against its positive, and
+#                            B2-01/start births from that positive).
 #   M2-01/*                : unsigned recipe and unsigned hierarchy each refused by default; each allow flag
 #                            lifts only its own input and does not accept a bad signature on it.
 #   M2-02/*                : head N-1 then N trusted with a persisted --hierarchy-floor; after a restart
@@ -86,7 +89,6 @@ BIFROST_SHA="${BIFROST_SHA:-}"
 MUNINN_JAR="target/muninn.jar"
 SIM_JAR="$BIFROST_DIR/sim/target/bifrost-sim.jar"
 GATES_JAR="$BIFROST_DIR/gates/target/bifrost-gates.jar"
-HIER_BUNDLE="$BIFROST_DIR/core/src/test/resources/mapping-fixtures/equipment-hierarchy"
 B2_SCRIPT="$BIFROST_DIR/scripts/make-b2-fixtures.sh"
 # Relative to BIFROST_DIR: the generator resolves its output against its own checkout.
 B2_OUT_REL="build/b2-muninn-gate"
@@ -117,6 +119,8 @@ ALL_CASES=(
   HAPPY DROP TAMPER LOCATION HIER-TAMPER
   B2-01/bifrost-recipe
   B2-01/nc-tamper-body B2-01/nc-tamper-manifest B2-01/nc-tamper-attestation B2-01/nc-revoked
+  B2-01/nc-tamper-udt-body B2-01/nc-revoked-udt B2-01/nc-tamper-hierarchy
+  B2-01/nc-tamper-head-attestation B2-01/nc-revoked-hierarchy
   B2-01/start
   M2-01/recipe-unsigned-default M2-01/hierarchy-unsigned-default M2-01/recipe-unsigned-require-attestation
   M2-01/allow-recipe-keeps-hierarchy M2-01/allow-hierarchy-keeps-recipe
@@ -276,8 +280,7 @@ cleanup() {
   kill_by_mainclass "$SIM_JAR_WIN" || true
   kill_by_mainclass "$MUNINN_JAR_WIN" || true
   [ -n "$COMPOSE_WIN" ] && docker compose -f "$COMPOSE_WIN" stop hivemq-ce >/dev/null 2>&1 || true
-  # Private keys live only for this run.
-  rm -rf "$WORK/keys" "$WORK/b2/.keys" "$BIFROST_DIR/$B2_OUT_REL" 2>/dev/null || true
+  rm -rf "$BIFROST_DIR/$B2_OUT_REL" 2>/dev/null || true
   if [ "$REPORT_WRITTEN" = 0 ]; then
     [ -n "$CASE" ] && record FAIL "gate exited with status $rc inside the case" ""
     write_report "gate exited with status $rc"
@@ -364,28 +367,31 @@ done
 pass "OPC-UA sim listening"
 
 # ---------------------------------------------------------------------------
-# Bifrost's own B2 generator, as a black box. KEEP_KEYS=1 keeps b2-publisher's private key for the UDT
-# publication below; the generator's copy is removed at once and the gate's copy on exit.
+# Bifrost's own B2 generator, as a black box. Without KEEP_KEYS it deletes its private keys on exit:
+# the gate only reads what Bifrost signed.
 case_start PRE-B2 "Bifrost make-b2-fixtures.sh prints [B2] PASS; SHA256SUMS hold; b2-summary names this Bifrost commit"
 B2="$WORK/b2"
 rm -rf "$BIFROST_DIR/$B2_OUT_REL"
-( cd "$BIFROST_DIR" && KEEP_KEYS=1 bash scripts/make-b2-fixtures.sh "$B2_OUT_REL" ) >"$WORK/out/b2.log" 2>&1 \
+( cd "$BIFROST_DIR" && bash scripts/make-b2-fixtures.sh "$B2_OUT_REL" ) >"$WORK/out/b2.log" 2>&1 \
   || { cat "$WORK/out/b2.log"; blocked "make-b2-fixtures.sh failed"; }
+grep -q "^\[B2\] PASS muninn material" "$WORK/out/b2.log" \
+  || blocked "make-b2-fixtures.sh printed no [B2] PASS muninn material (Bifrost before #77?)"
 grep -q "^\[B2\] PASS make-b2-fixtures.sh" "$WORK/out/b2.log" || blocked "make-b2-fixtures.sh printed no [B2] PASS"
 cp -R "$BIFROST_DIR/$B2_OUT_REL" "$B2"
-rm -rf "$BIFROST_DIR/$B2_OUT_REL" "$B2/.src" "$B2/.scratch"
+rm -rf "$BIFROST_DIR/$B2_OUT_REL" "$B2/.src" "$B2/.scratch" "$B2/.keys"
 ( cd "$B2" && sha256sum -c --quiet SHA256SUMS ) || blocked "B2 files do not match their SHA256SUMS"
-B2_COMMIT="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["bifrostCommit"])' "$B2/b2-summary.json")"
-B2_PUBLISHER="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["principals"]["publisher"])' "$B2/b2-summary.json")"
+b2_get() {  # $1=python expression over the summary d; prints its value
+  "$PY" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$B2/b2-summary.json" "$1" | tr -d '\r'
+}
+B2_COMMIT="$(b2_get 'd["bifrostCommit"]')"
+B2_PUBLISHER="$(b2_get 'd["principals"]["publisher"]')"
 [ "$B2_COMMIT" = "$BIFROST_HEAD" ] || blocked "b2-summary.json names Bifrost $B2_COMMIT, the checkout is $BIFROST_HEAD"
-[ -f "$B2/.keys/$B2_PUBLISHER.key" ] || blocked "no private key for $B2_PUBLISHER (KEEP_KEYS not honoured)"
-B2_KEYS_WIN="$(cygpath -m "$(pwd)/$B2/.keys")"
 case_inputs "$B2/SHA256SUMS" "$B2/b2-summary.json"
 pass "B2 material from Bifrost $B2_COMMIT, publisher $B2_PUBLISHER, $(wc -l <"$B2/SHA256SUMS" | tr -d ' ') files verified"
 B2_POS="$B2/positive/registry"
 
 # ---------------------------------------------------------------------------
-echo "[GATE] seed the source repository both publications read"
+echo "[GATE] seed the source repository the unsigned publication reads"
 cp scripts/fixtures/Line1-Mixer-1.0.0.json "$WORK/srcrepo/"
 git -C "$SRCREPO_WIN" init -q
 git -C "$SRCREPO_WIN" config core.autocrlf false
@@ -395,62 +401,39 @@ git -C "$SRCREPO_WIN" add Line1-Mixer-1.0.0.json
 git -C "$SRCREPO_WIN" commit -qm seed
 
 # ---------------------------------------------------------------------------
-# The signed registry: a copy of Bifrost's B2 positive registry (trust anchor, policy, signed mix-recipe)
-# plus the Muninn UDT signed by b2-publisher and a hierarchy release signed by proposer and approver.
-# OREG is the same registry with release 1.0.1 instead of 1.0.0, renewed to head version 2: a validly
-# signed head version 2 whose head bytes differ from the one SREG reaches.
-case_start PRE-SIGNED-REGISTRY "UDT signed by the B2 publisher and a two-key hierarchy release, published by Bifrost's CLI"
-KEYS="$WORK/keys"
+# The signed registries, copied unchanged from Bifrost's muninn/ material. SREG (positive): the UDT signed
+# by b2-publisher and release 1.0.0 at head version 1, signed by proposer and approver. OREG (other-head):
+# release 1.0.1 instead, renewed to head version 2, a validly signed version 2 whose head bytes differ
+# from SREG's. HEAD_V2_ATT (head-v2): SREG's head renewed to version 2 with the same head bytes. The
+# names the gate checks below are read from b2-summary.json and must be the ones it expects.
+case_start PRE-SIGNED-REGISTRY "Bifrost's signed UDT and two-key hierarchy registries (muninn positive, other-head, head-v2) as this gate expects them"
 SREG="$WORK/registry-signed"
 OREG="$WORK/registry-other"
-mkdir -p "$KEYS"
-KEYS_WIN="$(cygpath -m "$(pwd)/$KEYS")"
 SREG_WIN="$(cygpath -m "$(pwd)/$SREG")"
 OREG_WIN="$(cygpath -m "$(pwd)/$OREG")"
-cp -R "$B2_POS" "$SREG"
-AK="$SREG/identity/authorized-keys.jsonl"
-# The bundle's submission names 'proposer'; the approver must be another principal.
-for who in proposer approver; do
-  gates identity keygen "$who" --out "$KEYS_WIN" 2>/dev/null | head -1 >>"$AK"
-done
-[ "$(grep -c '"principal"' "$AK")" = "4" ] || blocked "expected four registered keys (two from B2, two added)"
+want="$REF $VERSION $B2_PUBLISHER $STREAM 1.0.0 record-line-a approval-1 proposer approver 1"
+got="$(b2_get '" ".join(str(x) for x in (m["udt"]["ref"], m["udt"]["version"], m["udt"]["publisher"], m["hierarchy"]["stream"], m["hierarchy"]["version"], m["hierarchy"]["record"], m["hierarchy"]["approval"], m["hierarchy"]["proposer"], m["hierarchy"]["approver"], m["hierarchy"]["headVersion"])) if (m := d.get("muninn")) else ""')" || got=""
+[ -n "$got" ] || blocked "b2-summary.json has no muninn block (Bifrost before #77?)"
+[ "$got" = "$want" ] || blocked "b2-summary.json muninn names '$got', the gate expects '$want'"
+cp -R "$B2/$(b2_get 'd["muninn"]["registries"]["positive"]')" "$SREG"
+cp -R "$B2/$(b2_get 'd["muninn"]["registries"]["otherHead"]')" "$OREG"
+B2_HEADV2="$B2/$(b2_get 'd["muninn"]["registries"]["headV2"]')"
+B2M="$B2/muninn"
 POLICY="$SREG/identity/activation-policy.json"
-"$PY" - "$POLICY" "$B2_PUBLISHER" "$REF" "$STREAM" <<'PY' || blocked "could not extend the B2 policy"
-import json, sys
-p, pub, ref, stream = sys.argv[1:]
-d = json.load(open(p, encoding="utf-8"))
-d["rules"] += [
-  {"id": "gate-publish-udt", "principal": pub, "action": "publish", "target": "recipe-publication",
-   "kind": "recipe-setpoints", "ref": ref},
-  {"id": "gate-publish-hierarchy", "principal": "proposer", "action": "publish", "target": "mapping-publication",
-   "kind": "mapping-release", "ref": stream},
-  {"id": "gate-approve-hierarchy", "principal": "approver", "action": "approve", "target": "mapping-publication",
-   "kind": "mapping-release", "ref": stream}]
-open(p, "w", encoding="utf-8", newline="\n").write(json.dumps(d, indent=1) + "\n")
-PY
-gates provenance publish "$SREG_WIN" "$SRCREPO_WIN" Line1-Mixer-1.0.0.json "$REF" "$VERSION" \
-  --by "$B2_PUBLISHER" --by-key "$B2_KEYS_WIN/$B2_PUBLISHER.key" >"$WORK/out/udt-publish.log" 2>&1 \
-  || { cat "$WORK/out/udt-publish.log"; blocked "signed publish of $REF@$VERSION by $B2_PUBLISHER failed"; }
-[ -f "$SREG/recipe/$REF/$VERSION/manifest.dsse.json" ] || blocked "no manifest.dsse.json after the signed publish"
-cmp -s "$SREG/recipe/$B2_REF/$VERSION/recipe-setpoints.yaml" "$B2_POS/recipe/$B2_REF/$VERSION/recipe-setpoints.yaml" \
-  || blocked "the B2 recipe changed in the copy"
-cp -R "$SREG" "$OREG"
-cp -R "$HIER_BUNDLE" "$WORK/hier-bundle"
-HIER_BUNDLE_WIN="$(cygpath -m "$(pwd)/$WORK/hier-bundle")"
-SIGNERS=(--by proposer --by-key "$KEYS_WIN/proposer.key" --approved-by approver --approved-by-key "$KEYS_WIN/approver.key")
-for r in "$SREG_WIN 1.0.0" "$OREG_WIN 1.0.1"; do
-  set -- $r
-  gates mapping approve "$1" "$HIER_BUNDLE_WIN" approval-1 "${SIGNERS[@]}" >/dev/null || blocked "mapping approve in $1 failed"
-  gates mapping publish "$1" "$HIER_BUNDLE_WIN" release "$2" --approval approval-1 "${SIGNERS[@]}" >/dev/null \
-    || blocked "mapping publish release $2 in $1 failed"
-done
 HEAD_ATT="$SREG/mappings/head-attestations/$STREAM.dsse.json"
-[ -f "$HEAD_ATT" ] || blocked "no head attestation after the signed mapping publish"
-gates mapping sign-head "$OREG_WIN" "$STREAM" "${SIGNERS[@]}" >/dev/null || blocked "mapping sign-head in the other registry failed"
+HEAD_V2_ATT="$B2_HEADV2/mappings/head-attestations/$STREAM.dsse.json"
+[ -f "$SREG/recipe/$REF/$VERSION/manifest.dsse.json" ] || blocked "no signed $REF@$VERSION in Bifrost's muninn registry"
+[ -f "$HEAD_ATT" ] || blocked "no head attestation in Bifrost's muninn registry"
+[ -f "$HEAD_V2_ATT" ] || blocked "no head attestation in Bifrost's head-v2 registry"
+cmp -s "$SREG/mappings/heads/$STREAM.json" "$B2_HEADV2/mappings/heads/$STREAM.json" \
+  || blocked "head-v2 holds other head bytes than the muninn registry"
+cmp -s "$HEAD_ATT" "$HEAD_V2_ATT" && blocked "head-v2 holds the same head attestation as the muninn registry"
 cmp -s "$SREG/mappings/heads/$STREAM.json" "$OREG/mappings/heads/$STREAM.json" \
   && blocked "the two registries hold the same head bytes"
-case_inputs "$B2_POS" "$SREG/recipe/$REF/$VERSION" "$SREG/mappings/heads/$STREAM.json" "$OREG/mappings/heads/$STREAM.json"
-pass "UDT $REF@$VERSION signed by $B2_PUBLISHER; release 1.0.0 at head v1; other registry: release 1.0.1 at head v2"
+cmp -s "$POLICY" "$B2M/revoked-udt/registry/identity/activation-policy.json" \
+  && blocked "Bifrost's revoked-udt policy equals the muninn positive policy"
+case_inputs "$SREG" "$OREG" "$HEAD_V2_ATT"
+pass "UDT $REF@$VERSION signed by $B2_PUBLISHER; release 1.0.0 at head v1; head-v2: same head at v2; other registry: release 1.0.1 at head v2"
 CANON="$WORK/registry/recipe/$REF/$VERSION/recipe-setpoints.yaml"
 SCANON="$SREG/recipe/$REF/$VERSION/recipe-setpoints.yaml"
 
@@ -679,6 +662,25 @@ for v in "tamper-body|provenance mismatch" "tamper-manifest|provenance mismatch"
   expect_refused "$reason" "$(cygpath -m "$(pwd)/$B2/$name/registry")" "$B2_REF"
   pass "$REFUSAL"
 done
+# A head attestation with one changed signature character: Bifrost's tamper-head-attestation,
+# muninn positive with only that change (also M2-01/allow-hierarchy-keeps-signature).
+BADHEAD="$B2M/tamper-head-attestation/registry"
+BADHEAD_RE="head attestation refused: no signature verifies for 'proposer'"
+# Bifrost's muninn variants: each is one change against muninn positive (SREG, which B2-01/start births
+# from below). Each is fed whole, UDT and hierarchy from the variant registry, with default settings.
+for v in "tamper-udt-body|provenance mismatch: computed" \
+         "revoked-udt|attestation refused: policy does not grant '$B2_PUBLISHER' publish on recipe-setpoints $REF" \
+         "tamper-hierarchy|provenance mismatch on payload/hierarchy/0.json" \
+         "tamper-head-attestation|$BADHEAD_RE" \
+         "revoked-hierarchy|head attestation refused: policy does not grant 'approver' approve on mapping-release $STREAM"; do
+  name="${v%%|*}"; reason="${v#*|}"
+  bifrost_reason="$("$PY" -c 'import json,sys; print([c["reason"] for c in json.load(open(sys.argv[1]))["cases"] if c["id"]==sys.argv[2]][0])' "$B2/b2-summary.json" "muninn-$name")"
+  case_start "B2-01/nc-$name" "refused: $reason; 0 messages (Bifrost: $bifrost_reason)"
+  case_inputs "$B2M/$name/registry"
+  vreg="$(cygpath -m "$(pwd)/$B2M/$name/registry")"
+  expect_refused "$reason" "$vreg" "$REF" --hierarchy "$vreg/mappings" "$STREAM" record-line-a
+  pass "$REFUSAL"
+done
 
 case_start B2-01/start "default settings (no trust flag): signed UDT + signed hierarchy birth, publisher $B2_PUBLISHER, DDATA on $DEVICE"
 case_inputs "$SREG/recipe/$REF/$VERSION" "$SREG/mappings/heads/$STREAM.json" "$HEAD_ATT"
@@ -699,18 +701,6 @@ pass "exit 0; attested by $B2_PUBLISHER; approval and head v1 attested; NBIRTH b
 # M2-01: each unsigned input refused by default; each allow flag lifts only its own input.
 UNSIGNED_RECIPE_RE="attestation refused: $REF@$VERSION is an unsigned publication"
 UNSIGNED_HIER_RE="has no approval attestation"
-BADHEAD="$WORK/registry-badhead"
-cp -R "$SREG" "$BADHEAD"
-"$PY" - "$BADHEAD/mappings/head-attestations/$STREAM.dsse.json" <<'PY'
-import re, sys
-p = sys.argv[1]
-b = open(p, "rb").read().decode("utf-8")
-m = re.search(r'"sig"\s*:\s*"([A-Za-z0-9+/=_-]{16,})"', b)
-i = m.start(1) + 8
-out = b[:i] + ("B" if b[i] != "B" else "C") + b[i + 1:]
-assert out != b
-open(p, "wb").write(out.encode("utf-8"))
-PY
 BADHEAD_WIN="$(cygpath -m "$(pwd)/$BADHEAD")"
 UNS_HIER=(--hierarchy "$MAPPINGS_WIN" "$STREAM" record-line-a)
 SIG_HIER=(--hierarchy "$SREG_WIN/mappings" "$STREAM" record-line-a)
@@ -750,7 +740,7 @@ pass "$REFUSAL"
 
 case_start M2-01/allow-hierarchy-keeps-signature "both allow flags do not accept a head attestation with a changed signature"
 case_inputs "$BADHEAD/mappings/head-attestations/$STREAM.dsse.json"
-expect_refused "head attestation refused" "$SREG_WIN" "$REF" "${UNSIGNED[@]}" --hierarchy "$BADHEAD_WIN/mappings" "$STREAM" record-line-a
+expect_refused "$BADHEAD_RE" "$SREG_WIN" "$REF" "${UNSIGNED[@]}" --hierarchy "$BADHEAD_WIN/mappings" "$STREAM" record-line-a
 pass "$REFUSAL"
 
 case_start M2-01/allow-recipe-control "--allow-unsigned-recipe, unsigned recipe + signed hierarchy -> births (the flag works)"
@@ -788,9 +778,8 @@ feed_to "$WORK/out/floor-v1.log" "$SREG_WIN" "$REF" "${SIG_HIER[@]}" --hierarchy
 grep -q '"headVersion" : 1' "$FLOOR" || { cat "$FLOOR"; fail "head version 1 not recorded"; }
 pass "exit 0; floor records head version 1"
 
-case_start M2-02/trust-head-n "head renewed to version 2 (N) by Bifrost's sign-head; trusted and recorded"
-gates mapping sign-head "$SREG_WIN" "$STREAM" "${SIGNERS[@]}" >/dev/null || fail "mapping sign-head (renew to version 2) failed"
-cp "$HEAD_ATT" "$WORK/head-v2.dsse.json"
+case_start M2-02/trust-head-n "head renewed to version 2 (N) by Bifrost (B2 head-v2, same head bytes); trusted and recorded"
+cp "$HEAD_V2_ATT" "$HEAD_ATT"
 case_inputs "$SREG/mappings/heads/$STREAM.json" "$HEAD_ATT"
 feed_to "$WORK/out/floor-v2.log" "$SREG_WIN" "$REF" "${SIG_HIER[@]}" --hierarchy-floor "$FLOOR_WIN"
 [ "$code" -eq 0 ] || { cat "$WORK/out/floor-v2.log"; fail "exit $code, expected 0"; }
@@ -809,7 +798,7 @@ cmp -s "$FLOOR" "$WORK/floor-after-v2.json" || fail "the refused start changed t
 pass "$REFUSAL; floor file unchanged"
 
 case_start M2-02/floor-refuses-other-body-n "restart with the floor, a validly signed head version 2 with other bytes -> refused; floor unchanged; 0 messages"
-cp "$WORK/head-v2.dsse.json" "$HEAD_ATT"
+cp "$HEAD_V2_ATT" "$HEAD_ATT"
 case_inputs "$OREG/mappings/heads/$STREAM.json" "$OREG/mappings/head-attestations/$STREAM.dsse.json" "$FLOOR"
 expect_refused "head floor refused: $STREAM head version 2 has other bytes than when it was trusted" \
   "$SREG_WIN" "$REF" --hierarchy "$OREG_WIN/mappings" "$STREAM" record-line-a --hierarchy-floor "$FLOOR_WIN"
@@ -830,7 +819,7 @@ case_start M2-02/no-floor-n-1 "no floor: head version 1 -> births"
 cp "$WORK/head-v1/$STREAM.dsse.json" "$HEAD_ATT"
 case_inputs "$HEAD_ATT"
 feed_to "$WORK/out/no-floor-v1.log" "$SREG_WIN" "$REF" "${SIG_HIER[@]}"
-cp "$WORK/head-v2.dsse.json" "$HEAD_ATT"
+cp "$HEAD_V2_ATT" "$HEAD_ATT"
 [ "$code" -eq 0 ] || { cat "$WORK/out/no-floor-v1.log"; fail "exit $code, expected 0"; }
 grep -q "head version 1 attested" "$WORK/out/no-floor-v1.log" || fail "head version 1 not logged"
 pass "exit 0; head version 1 attested"
@@ -913,13 +902,9 @@ pass "rebirth refused (provenance mismatch), NDEATH bdSeq 0, exit 1, one NBIRTH"
 # Muninn checks the publisher's grant when it verifies a recipe: at start and at every rebirth (M2, the
 # revocation table). Removing the grant refuses the next rebirth and the next start; restoring it lets a
 # new session birth.
+# The revoked policy is Bifrost's revoked-udt one: muninn positive's without the b2-publish-udt rule.
 cp "$POLICY" "$WORK/policy-granted.json"
-"$PY" - "$POLICY" "$WORK/policy-revoked.json" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-d["rules"] = [r for r in d["rules"] if r["id"] != "gate-publish-udt"]
-open(sys.argv[2], "w", encoding="utf-8", newline="\n").write(json.dumps(d, indent=1) + "\n")
-PY
+cp "$B2M/revoked-udt/registry/identity/activation-policy.json" "$WORK/policy-revoked.json"
 REVOKED_RE="attestation refused: policy does not grant '$B2_PUBLISHER' publish on recipe-setpoints $REF"
 
 case_start REBIRTH-REVOKED "publish grant removed under a live signed session -> rebirth refused, NDEATH, exit 1"
@@ -963,7 +948,7 @@ expect_refused "head rollback: $STREAM head version 1 is below version 2" "$SREG
 pass "$REFUSAL"
 
 case_start M2-03/restored-session "grant and head version 2 restored -> new session: one NBIRTH byte-identical, DBIRTH, DDATA x3 on $DEVICE; nothing before it"
-cp "$WORK/head-v2.dsse.json" "$HEAD_ATT"
+cp "$HEAD_V2_ATT" "$HEAD_ATT"
 case_inputs "$POLICY" "$HEAD_ATT" "$FLOOR" "$SREG/recipe/$REF/$VERSION"
 [ "$(msg_count)" -eq 0 ] || fail "the observer saw $(msg_count) messages before the restored session"
 set +e
