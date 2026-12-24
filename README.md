@@ -18,6 +18,7 @@ Mimir (Mímir)가 기준 UDT 정의를 도출하고 Bifrost 게이트가 이를 
 
 ```bash
 mvn install        # Java 17; shades an executable target/muninn.jar
+mvn -f confirm/pom.xml package   # confirm/target/muninn-confirm.jar, only for --confirm
 ```
 
 ## 실행
@@ -88,6 +89,15 @@ NBIRTH의 `seq`는 0이며, `bdSeq`, 단발 실행과 바이트 단위로 같은
 
 단일 스레드가 모든 판단을 맡는다. MQTT 콜백과 종료 훅(shutdown hook)은 이벤트(rebirth, 호스트 상태, 연결 끊김, 중지)를 큐에 넣기만 하고, 세션 루프가 데이터 주기 사이에 이벤트를 꺼내 처리한다. rebirth나 호스트 오프라인 전환이 발행 작업 도중에 끼어드는 일은 없다.
 
+### 재연결과 재전송 (--reconnect)
+
+구현은 됐지만 병합 전 초안 계약 Q-wire v2를 쓰며, 플래그를 주지 않으면 기존 동작 그대로다. 현재 값을 읽는 소비자가 모두 Q-wire v2의 재전송 표시를 구분할 때만 켠다. 자세한 내용은 `docs/design/2026-12-24-reconnect-store-forward.md`에 있다.
+
+- `--reconnect`: 끊겨도 샘플링을 계속하고 다시 연결하며 샘플 번호를 붙인다. `--session`과 `--hierarchy`가 필요하다.
+- `--store <dir>`: 샘플을 디스크에 남기고 끊긴 동안의 샘플을 다시 보낸다. `--primary-host`, `--store-max-bytes`, `--store-max-age`가 필요하다.
+- `--confirm`: 저장 확인 구성요소(`confirm/`)의 확인을 받아 저장되지 않은 샘플을 다시 보낸다.
+- `--keepalive`, `--detect-margin`, `--replay-batch`, `--confirm-retry`: 값을 바꾼다.
+
 ## 샘플 품질과 타임스탬프
 
 Muninn은 모든 인스턴스 멤버에서 값만 꺼내지 않고 OPC UA DataValue 전체를 보존한다. DBIRTH, NDATA, DDATA로 발행하는 모든 샘플 메트릭에는 요청한 소스·서버 타임스탬프와 함께 명시된 OPC UA 품질 메타데이터가 포함된다.
@@ -129,7 +139,7 @@ Muninn은 모든 인스턴스 멤버에서 값만 꺼내지 않고 OPC UA DataVa
 
 ## 솔직한 범위
 
-- **세션 수명 주기와 전달**: 단발 실행이 기본이며, `--session`으로 지속 에지 노드를 실행한다. 브로커 연결이 끊긴 뒤 세션이 스스로 재연결하지 않는다. 브로커가 Will을 발행하고 프로세스는 종료 코드 2로 끝나며, 슈퍼바이저(systemd, 컨테이너 재시작 정책)가 다시 시작하면 재시작된 프로세스는 새 birth를 발행하는 새 세션이 된다. store-and-forward는 없다. Primary Host가 오프라인인 동안에는 샘플링도 버퍼링도 하지 않는다. 매 주기 모든 데이터 메시지에는 규격에 맞는 멤버 전체가 들어간다(report-by-exception 없음).
+- **세션 수명 주기와 전달**: 단발 실행이 기본이며, `--session`으로 지속 에지 노드를 실행한다. `--reconnect`를 주지 않으면 브로커 연결이 끊긴 뒤 세션이 스스로 재연결하지 않는다. 브로커가 Will을 발행하고 프로세스는 종료 코드 2로 끝나며, 슈퍼바이저(systemd, 컨테이너 재시작 정책)가 다시 시작하면 재시작된 프로세스는 새 birth를 발행하는 새 세션이 된다. `--store`를 주지 않으면 store-and-forward도 없고, Primary Host가 오프라인인 동안에는 샘플링도 버퍼링도 하지 않는다. 매 주기 모든 데이터 메시지에는 규격에 맞는 멤버 전체가 들어간다(report-by-exception 없음).
 - **송출 검증은 범위가 아니라 구조와 타입만 확인한다** — 공학 범위(engineering range)가 아니라 멤버 이름 + `MetricDataType`으로 걸러낸다(범위는 Bifrost spec 게이트에서 다루는 설계 시점 거버넌스 영역이다).
 - **출처 검증 = 콘텐츠 해시 대조와 발행자 증명** — 기본으로 발행자 증명을 요구하며, `--allow-unsigned-recipe`로 허용한 미서명 발행물은 콘텐츠 해시만 대조하므로 누가 발행했는지가 아니라 발행 이후 무결성만 확인한다. 서명된 발행물은 등록된 어느 발행자가 그 바이트를 발행했는지까지 증명하며, Bifrost 정책(`<registryDir>/identity/activation-policy.json`)이 그 발행자에게 여전히 `publish` 권한을 부여하는지도 확인한다(권한을 제거하면 다음 birth가 거부된다). 다만 이 버전이 Bifrost 활성화 원장에서 활성화된 버전인지, 이전 버전으로 되돌아가는 것은 아닌지(Muninn은 명령줄에서 받은 버전을 그대로 공급한다)는 검사하지 않는다. Bifrost는 레시피(MasterSpec)만 활성화하고 Muninn이 birth하는 UDT 정의는 활성화할 수 없어, 이를 가리키는 원장 항목이 없기 때문이다. `--hierarchy` 릴리스 체인은 이제 Bifrost의 승인 증명과 head 증명을 검사하지만, 서명이 유효하고 만료되지 않은 채 이전 버전으로 되돌아간 head는 `--hierarchy-floor`를 지정해야 거부한다(Bifrost의 자체 앵커는 읽지 않는다).
 - 단일 브로커 / 단일 에지 / 단일 인스턴스 / localhost.

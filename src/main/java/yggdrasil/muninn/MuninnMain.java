@@ -24,7 +24,10 @@ import org.eclipse.tahu.message.model.MetricDataType;
  *   feed    &lt;registryDir&gt; &lt;ref&gt; &lt;version&gt; &lt;opcEndpoint&gt; &lt;nsUri&gt; &lt;instanceNodeIdent&gt;
  *           &lt;mqttUrl&gt; &lt;group&gt; &lt;edge&gt; [--inject-bogus &lt;member&gt;]
  *           [--hierarchy &lt;mappingsDir&gt; &lt;stream&gt; &lt;equipmentInstanceId&gt;]
- *           [--session &lt;periodMs&gt; [--max-cycles N] [--primary-host &lt;hostId&gt;]]
+ *           [--session &lt;periodMs&gt; [--max-cycles N] [--primary-host &lt;hostId&gt;]
+ *            [--reconnect [--keepalive &lt;s&gt;] [--detect-margin &lt;duration&gt;]
+ *             [--store &lt;dir&gt; --store-max-bytes N --store-max-age &lt;duration&gt; [--replay-batch N]
+ *              [--confirm [--confirm-retry &lt;duration&gt;]]]]]
  *           [--hierarchy-floor &lt;file&gt;] [--require-attestation]
  *           [--allow-unsigned-recipe] [--allow-unsigned-hierarchy]
  *   observe &lt;mqttUrl&gt; &lt;group&gt; &lt;birthOutFile&gt; &lt;ndataOutFile&gt;
@@ -99,6 +102,7 @@ public final class MuninnMain {
         long sessionPeriod = 0;
         int maxCycles = 0;
         String primaryHost = null;
+        ReconnectFlags reconnect = new ReconnectFlags();
         boolean requireAll = false;
         boolean allowUnsignedRecipe = false;
         boolean allowUnsignedHierarchy = false;
@@ -116,6 +120,8 @@ public final class MuninnMain {
                 maxCycles = Integer.parseInt(args[++i]);
             } else if ("--primary-host".equals(args[i]) && i + 1 < args.length) {
                 primaryHost = args[++i];
+            } else if (ReconnectFlags.takes(args[i])) {
+                i = reconnect.read(args, i);
             } else if ("--require-attestation".equals(args[i])) {
                 requireAll = true;
             } else if ("--allow-unsigned-recipe".equals(args[i])) {
@@ -127,6 +133,13 @@ public final class MuninnMain {
                 usage();
                 System.exit(2);
             }
+        }
+
+        String refused = reconnect.check(sessionPeriod, hierarchy != null, primaryHost);
+        if (refused != null) {
+            System.err.println(refused);
+            usage();
+            System.exit(2);
         }
 
         // An allow flag narrows --require-attestation: '--require-attestation --allow-unsigned-recipe' requires a
@@ -175,7 +188,7 @@ public final class MuninnMain {
         if (sessionPeriod > 0) {
             System.exit(session(registryDir, ref, version, hierarchy, floor, opcEndpoint, nsUri, instanceNodeIdent,
                     mqttUrl, group, edge, injectBogus, sessionPeriod, maxCycles, primaryHost, requireRecipe,
-                    requireHierarchy));
+                    requireHierarchy, reconnect));
         }
 
         // 2. Re-parse the governed contract from the verified bytes.
@@ -244,7 +257,7 @@ public final class MuninnMain {
     private static int session(String registryDir, String ref, String version, String[] hierarchy, Path floor,
             String opcEndpoint, String nsUri, String instanceNodeIdent, String mqttUrl, String group,
             String edge, String injectBogus, long periodMs, int maxCycles, String primaryHost,
-            boolean requireRecipe, boolean requireHierarchy) throws Exception {
+            boolean requireRecipe, boolean requireHierarchy, ReconnectFlags reconnect) throws Exception {
         EdgeSession.Verifier verifier = birthVerifier(Path.of(registryDir), ref, version, hierarchy, floor,
                 requireRecipe, requireHierarchy);
         OpcUaClient c = OpcUaClient.create(opcEndpoint);
@@ -254,6 +267,15 @@ public final class MuninnMain {
                         ? s.withType(MetricDataType.String)
                         : s)
                 .toList();
+
+        if (reconnect.on) {
+            try {
+                return reconnecting(verifier, sampler, mqttUrl, group, edge, periodMs, maxCycles, primaryHost,
+                        reconnect);
+            } finally {
+                c.disconnect();
+            }
+        }
 
         BlockingQueue<EdgeSession.Event> events = new LinkedBlockingQueue<>();
         EdgeSession session = new EdgeSession(new PahoTransport(mqttUrl, edge, events), verifier, sampler,
@@ -271,6 +293,40 @@ public final class MuninnMain {
             c.disconnect();
         }
         System.out.println("[MUNINN] session ended after " + session.dataCycles() + " data cycles, exit " + code);
+        try {
+            Runtime.getRuntime().removeShutdownHook(hook);
+        } catch (IllegalStateException alreadyShuttingDown) {
+            // The hook asked for this stop; the JVM is exiting anyway.
+        }
+        return code;
+    }
+
+    /** {@code feed --session --reconnect}: the session outlives its connections. */
+    private static int reconnecting(EdgeSession.Verifier verifier, EdgeSession.Sampler sampler, String mqttUrl,
+            String group, String edge, long periodMs, int maxCycles, String primaryHost, ReconnectFlags f)
+            throws Exception {
+        EdgeSession.Birth first = verifier.verify();
+        CountDownLatch done = new CountDownLatch(1);
+        Thread hook = null;
+        int code;
+        try (SampleStore store = f.store == null ? null
+                : SampleStore.open(f.store, group, edge, first.device(), f.storeMaxBytes, f.storeMaxAgeMs)) {
+            ReconnectSession session = new ReconnectSession(
+                    (events, confirmations) -> new PahoTransport(mqttUrl, edge, events, confirmations, f.keepAliveS,
+                            ReconnectFlags.PUBLISH_LIMIT_MS),
+                    verifier, sampler, group, edge, first, store,
+                    ReconnectSession.Options.of(periodMs, maxCycles, primaryHost, f.marginMs(), f.replayBatch,
+                            f.confirm ? f.confirmRetryMs : 0));
+            hook = shutdownStop(session::requestStop, done);
+            Runtime.getRuntime().addShutdownHook(hook);
+            System.out.println("[MUNINN] session up: period " + periodMs + " ms, reconnecting, sample stream "
+                    + session.stream() + (store == null ? ", no store" : ", store " + f.store)
+                    + (primaryHost == null ? "" : ", waiting for host " + primaryHost));
+            code = session.run();
+            System.out.println("[MUNINN] session ended after " + session.cycles() + " samples, exit " + code);
+        } finally {
+            done.countDown();
+        }
         try {
             Runtime.getRuntime().removeShutdownHook(hook);
         } catch (IllegalStateException alreadyShuttingDown) {
@@ -303,8 +359,12 @@ public final class MuninnMain {
      * and holds the JVM up to 5 s until {@code done} says the loop has finished.
      */
     static Thread shutdownStop(BlockingQueue<EdgeSession.Event> events, CountDownLatch done) {
+        return shutdownStop(() -> events.add(new EdgeSession.Stop()), done);
+    }
+
+    private static Thread shutdownStop(Runnable requestStop, CountDownLatch done) {
         return new Thread(() -> {
-            events.add(new EdgeSession.Stop());
+            requestStop.run();
             try {
                 done.await(5, TimeUnit.SECONDS);
             } catch (InterruptedException ignored) {
@@ -396,7 +456,8 @@ public final class MuninnMain {
                 + "<instanceNodeIdent> <mqttUrl> <group> <edge> [--inject-bogus <member>] "
                 + "[--hierarchy <mappingsDir> <stream> <equipmentInstanceId>] "
                 + "[--hierarchy-floor <file>] "
-                + "[--session <periodMs> [--max-cycles N] [--primary-host <hostId>]] [--require-attestation] "
+                + "[--session <periodMs> [--max-cycles N] [--primary-host <hostId>] "
+                + ReconnectFlags.USAGE + "] [--require-attestation] "
                 + "[--allow-unsigned-recipe] [--allow-unsigned-hierarchy]");
         System.err.println("  observe <mqttUrl> <group> <birthOutFile> <ndataOutFile> "
                 + "[--expect-ndata N] [--timeout-ms M] [--ndata-values <file>]");

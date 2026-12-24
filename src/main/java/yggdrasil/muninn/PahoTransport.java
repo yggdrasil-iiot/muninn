@@ -2,6 +2,7 @@ package yggdrasil.muninn;
 
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.BlockingQueue;
+import java.util.function.Consumer;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -20,19 +21,34 @@ import org.eclipse.tahu.message.model.SparkplugBPayload;
  * {@code muninn-edge-<edge>} with the session's NDEATH Will. Incoming messages are only translated
  * into {@link EdgeSession.Event}s on the queue — the session thread decides what they mean.
  */
-public final class PahoTransport implements EdgeSession.Transport, MqttCallback {
+public final class PahoTransport implements ReconnectSession.Link, MqttCallback {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private final String broker;
     private final String clientId;
-    private final BlockingQueue<EdgeSession.Event> events;
-    private MqttClient client;
+    private final Consumer<EdgeSession.Event> events;
+    private final Consumer<byte[]> confirmations;
+    private final int keepAliveS;
+    private final long publishLimitMs;
+    private volatile MqttClient client;
 
     public PahoTransport(String broker, String edge, BlockingQueue<EdgeSession.Event> events) {
+        this(broker, edge, events::add, c -> { }, MqttConnectOptions.KEEP_ALIVE_INTERVAL_DEFAULT, -1);
+    }
+
+    /**
+     * @param confirmations  payloads of the store-confirmation topic, if the session subscribes to it
+     * @param publishLimitMs how long one publish may block before it fails; -1 for no limit
+     */
+    PahoTransport(String broker, String edge, Consumer<EdgeSession.Event> events, Consumer<byte[]> confirmations,
+            int keepAliveS, long publishLimitMs) {
         this.broker = broker;
         this.clientId = "muninn-edge-" + edge;
         this.events = events;
+        this.confirmations = confirmations;
+        this.keepAliveS = keepAliveS;
+        this.publishLimitMs = publishLimitMs;
     }
 
     @Override
@@ -40,9 +56,11 @@ public final class PahoTransport implements EdgeSession.Transport, MqttCallback 
         MqttConnectOptions o = new MqttConnectOptions();
         o.setCleanSession(true);
         o.setWill(willTopic, willPayload, 1, false);
+        o.setKeepAliveInterval(keepAliveS);
         client = new MqttClient(broker, clientId, new MemoryPersistence());
         client.setCallback(this);
         client.connect(o);
+        client.setTimeToWait(publishLimitMs);
     }
 
     @Override
@@ -67,10 +85,35 @@ public final class PahoTransport implements EdgeSession.Transport, MqttCallback 
     }
 
     @Override
+    public void abandon() {
+        MqttClient c = client;
+        client = null;
+        if (c == null) {
+            return;
+        }
+        try {
+            if (c.isConnected()) {
+                c.disconnectForcibly(0, 500, false);
+            }
+        } catch (Exception e) {
+            // The socket goes either way; close(true) below frees what is left.
+        }
+        try {
+            c.close(true);
+        } catch (Exception e) {
+            System.out.println("[MUNINN] mqtt client not closed: " + e.getMessage());
+        }
+    }
+
+    @Override
     public void messageArrived(String topic, MqttMessage m) {
+        if (topic.startsWith("yggdrasil/stored/v1/")) {
+            confirmations.accept(m.getPayload());
+            return;
+        }
         EdgeSession.Event e = translate(topic, m.getPayload());
         if (e != null) {
-            events.add(e);
+            events.accept(e);
         }
     }
 
@@ -102,7 +145,7 @@ public final class PahoTransport implements EdgeSession.Transport, MqttCallback 
     @Override
     public void connectionLost(Throwable cause) {
         System.out.println("[MUNINN] connection lost: " + cause.getMessage());
-        events.add(new EdgeSession.ConnectionLost(String.valueOf(cause.getMessage())));
+        events.accept(new EdgeSession.ConnectionLost(String.valueOf(cause.getMessage())));
     }
 
     @Override
