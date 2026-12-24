@@ -169,7 +169,8 @@ public final class SparkplugCodec {
 
     private static SparkplugBPayload buildSamples(List<SampledMember> conformant, long seq) throws Exception {
         SparkplugBPayloadBuilder b = new SparkplugBPayloadBuilder().setTimestamp(new Date()).setSeq(seq);
-        for (SampledMember s : conformant) {
+        for (SampledMember read : conformant) {
+            SampledMember s = SampleRecord.wire(read);
             if (s.type() == null) {
                 // W1: a missing metric needs its declared datatype; egress declares it first.
                 throw new IllegalArgumentException(s.name() + ": no declared datatype");

@@ -91,7 +91,7 @@ NBIRTH의 `seq`는 0이며, `bdSeq`, 단발 실행과 바이트 단위로 같은
 
 ### 재연결과 재전송 (--reconnect)
 
-구현은 됐지만 병합 전 초안 계약 Q-wire v2를 쓰며, 플래그를 주지 않으면 기존 동작 그대로다. 현재 값을 읽는 소비자가 모두 Q-wire v2의 재전송 표시를 구분할 때만 켠다. 자세한 내용은 `docs/design/2026-12-24-reconnect-store-forward.md`에 있다.
+이 기능은 Q-wire v2 계약을 사용한다. 플래그를 지정하지 않으면 기존 동작은 바뀌지 않는다. 현재 값을 읽는 모든 소비자가 Q-wire v2 재전송 표시를 구분할 수 있을 때만 켜야 하며, 자세한 내용은 `docs/design/2026-12-24-reconnect-store-forward.md`에 있다.
 
 - `--reconnect`: 끊겨도 샘플링을 계속하고 다시 연결하며 샘플 번호를 붙인다. `--session`과 `--hierarchy`가 필요하다.
 - `--store <dir>`: 샘플을 디스크에 남기고 끊긴 동안의 샘플을 다시 보낸다. `--primary-host`, `--store-max-bytes`, `--store-max-age`가 필요하다.
