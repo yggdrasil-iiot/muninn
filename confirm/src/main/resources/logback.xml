@@ -1,0 +1,7 @@
+<configuration>
+  <!-- Without this, Logback's default prints every debug line of the Kafka client. -->
+  <appender name="OUT" class="ch.qos.logback.core.ConsoleAppender">
+    <encoder><pattern>%d %-5level %logger{20} %msg%n</pattern></encoder>
+  </appender>
+  <root level="WARN"><appender-ref ref="OUT"/></root>
+</configuration>

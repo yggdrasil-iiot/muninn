@@ -4,6 +4,7 @@ import java.math.BigInteger;
 import java.util.Date;
 import java.util.List;
 
+import org.eclipse.tahu.message.model.Metric;
 import org.eclipse.tahu.message.model.Metric.MetricBuilder;
 import org.eclipse.tahu.message.model.MetricDataType;
 import org.eclipse.tahu.message.model.PropertyDataType;
@@ -58,6 +59,12 @@ public final class SparkplugCodec {
 
     /** Q-wire v1 missing reason (String); only on {@code is_null} metrics. */
     public static final String MISSING_REASON = "missing_reason";
+
+    /** Q-wire v2 (draft, {@code docs/contracts/q-wire-v2.md}): the stream of the sample (String), its number in it
+     *  (Int64) and, on a replayed sample only, the SHA-256 of the definition it was read under (String). */
+    public static final String SAMPLE_STREAM = "sample_stream";
+    public static final String SAMPLE_SEQ = "sample_seq";
+    public static final String DEFINITION_SHA256 = "definition_sha256";
 
     static final int QUALITY_GOOD = 192;
     static final int QUALITY_BAD = 0;
@@ -140,6 +147,24 @@ public final class SparkplugCodec {
     /** DDATA at the given {@code seq} carrying one metric per conformant sample. */
     public static SparkplugBPayload buildDdata(List<SampledMember> conformant, long seq) throws Exception {
         return buildSamples(conformant, seq);
+    }
+
+    /**
+     * DDATA of one numbered sample (Q-wire v2, W12): the v1 metrics plus the number on each of them, and
+     * on a replay {@code is_historical} and the definition's hash (W14).
+     */
+    static SparkplugBPayload buildNumberedDdata(SampleRecord r, long seq, boolean replay) throws Exception {
+        SparkplugBPayload p = buildSamples(r.members(), seq);
+        for (Metric m : p.getMetrics()) {
+            PropertySet s = m.getProperties();
+            s.setProperty(SAMPLE_STREAM, new PropertyValue<>(PropertyDataType.String, r.stream()));
+            s.setProperty(SAMPLE_SEQ, new PropertyValue<>(PropertyDataType.Int64, r.seq()));
+            if (replay) {
+                s.setProperty(DEFINITION_SHA256, new PropertyValue<>(PropertyDataType.String, r.definitionSha256()));
+                m.setHistorical(true);
+            }
+        }
+        return p;
     }
 
     private static SparkplugBPayload buildSamples(List<SampledMember> conformant, long seq) throws Exception {

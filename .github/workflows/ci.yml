@@ -27,3 +27,5 @@ jobs:
           cache: maven
       - name: Build and test
         run: mvn -B -ntp install
+      - name: Build and test the store confirmer
+        run: mvn -B -ntp -f confirm/pom.xml package
