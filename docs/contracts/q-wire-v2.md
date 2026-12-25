@@ -103,6 +103,10 @@ The rules above stay as written, but the merged consumers differ from them in tw
 - W22: `vor` uses no value of a malformed message and still counts its `seq`, but it does not record the message as refused.
 - W23: the Forseti engine voids a number when its messages claim different times or when every sample is in conflict. When only some samples conflict and the times agree, it drops those samples and still counts the number as delivered. W23 says that neither message is evidence for the number.
 
+## Difference from Sparkplug 3.0
+
+Sparkplug 3.0 requires a timestamp on every metric of an `NBIRTH`, a `DBIRTH`, an `NDATA`, and a `DDATA` (`tck-id-payloads-name-birth-data-requirement`). Muninn does not always send one. A member has no timestamp when the server gives no source timestamp, because W3 of `q-wire.md` does not allow a made-up time. This was found on 2026-12-25 and is not corrected. A correction changes a rule and requires a new version.
+
 ## Limits
 
 - The properties make messages larger. A Tahu 1.0.14 encoding of 20 `Double` metrics is 2,059 bytes in v1, 3,739 bytes live in v2 and 5,559 bytes replayed in v2, with the largest `sample_seq`. One Forseti bridge took 2,000 live messages of 20 `Double` metrics per second on a development PC (`../design/2026-12-24-reconnect-store-forward.md`). No field network was measured.

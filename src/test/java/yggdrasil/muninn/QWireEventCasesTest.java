@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -39,8 +40,8 @@ import org.eclipse.tahu.protobuf.SparkplugBProto;
 import org.junit.jupiter.api.Test;
 
 /**
- * Checks {@code docs/contracts/q-wire-event-v1-cases.json} against the rules of
- * {@code docs/contracts/q-wire-event.md}. The outcomes in the file were written by hand; the rules are
+ * Checks {@code docs/contracts/q-wire-event-v2-cases.json} against the rules of
+ * {@code docs/contracts/q-wire-event-v2.md}. The outcomes in the file were written by hand; the rules are
  * written a second time here, and both must agree. Every message goes through a real Tahu encode and
  * decode first, so each case can be put on the wire. This tests the cases, not Muninn: nothing in
  * Muninn sends these records yet.
@@ -48,19 +49,18 @@ import org.junit.jupiter.api.Test;
 class QWireEventCasesTest {
 
     private static final Path DIR = Path.of("docs", "contracts");
+    private static final Pattern UUID = Pattern.compile("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}");
     private static final long MAX_SEQ = (1L << 53) - 1;
 
     /** What each intake entry carries (table "Intake metrics"); true: may be missing. */
     private static final Map<String, Map<String, Boolean>> ENTRIES = Map.of(
             "opened", Map.of("Intake/Entry", false, "Intake/ConfigSha256", false),
-            "through", Map.of("Intake/Entry", false, "Intake/ServerTime", false, "Intake/EventDelayMs", false),
             "idle", Map.of("Intake/Entry", false),
             "lost", Map.of("Intake/Entry", false, "Intake/Reason", false),
             "rejected", Map.of("Intake/Entry", false, "Intake/Reason", false, "Intake/EventTime", true,
                     "Intake/ResultId", true, "Intake/SequenceNumber", true));
     private static final Map<String, String> INTAKE_TYPES = Map.of("Intake/Entry", "String",
-            "Intake/ConfigSha256", "String", "Intake/ServerTime", "Int64", "Intake/EventDelayMs", "Int64",
-            "Intake/Reason", "String", "Intake/EventTime", "Int64", "Intake/ResultId", "String",
+            "Intake/ConfigSha256", "String", "Intake/Reason", "String", "Intake/EventTime", "Int64", "Intake/ResultId", "String",
             "Intake/SequenceNumber", "String");
 
     private static final Map<String, MetricDataType> TYPES = Map.of("String", MetricDataType.String,
@@ -122,7 +122,7 @@ class QWireEventCasesTest {
     void theBirthDeclaresEveryMemberAndEveryIntakeMetric() throws Exception {
         Map<String, String> declared = new HashMap<>();
         for (M m : wire(cases.get("dbirth"))) {
-            assertTrue(m.missing() && m.time() == null && !m.historical(), m.name());
+            assertTrue(m.missing() && m.time() != null && !m.historical(), m.name());
             assertEquals(Map.of("record_kind", new P("String", "declaration"),
                     "missing_reason", new P("String", "no-record")), m.props(), m.name());
             assertEquals(null, declared.put(m.name(), m.type()), m.name());
@@ -148,39 +148,26 @@ class QWireEventCasesTest {
     // --- many records ---
 
     @Test
-    void everySequenceConfirmsAsWrittenAfterEveryRecord() throws Exception {
-        for (JsonNode s : cases.get("sequences")) {
+    void everySetShowsAsWrittenInEveryOrder() throws Exception {
+        for (JsonNode s : cases.get("sets")) {
             String id = s.get("id").asText();
-            List<Rec> got = new ArrayList<>();
-            List<Rec> never = new ArrayList<>();
-            List<Stretch> confirmed = List.of();
-            for (JsonNode step : s.get("steps")) {
-                Rec r = record(step.get("record"));
-                if (step.path("never_arrives").asBoolean()) {
-                    never.add(r);
-                    continue;
-                }
-                got.add(r);
-                confirmed = confirmed(got);
-                assertEquals(stretches(step.get("confirmed")), confirmed, id + ", after " + got.size() + " records");
-                for (Rec n : never) {
-                    assertTrue(confirmed.stream().noneMatch(c -> c.after() < n.time() && n.time() < c.before()),
-                            id + ": a result that never arrived is confirmed");
-                }
+            List<List<M>> got = new ArrayList<>();
+            for (JsonNode m : s.get("messages")) {
+                got.add(wire(m.get("metrics")));
             }
-            for (int i = 0; i < 50; i++) {
-                List<Rec> other = new ArrayList<>(got);
-                Collections.shuffle(other, new Random(i));
-                assertEquals(confirmed, confirmed(other), id + ": the order of arrival matters");
+            for (int i = 0; i < 24; i++) {
+                Shown shown = show(got);
+                assertEquals(numbers(s.get("missing")), shown.missing(), id + " missing");
+                assertEquals(numbers(s.get("conflict")), shown.conflict(), id + " conflict");
+                assertEquals(numbers(s.get("not_understood")), shown.notUnderstood(), id + " not understood");
+                assertEquals(s.get("refused").asInt(), shown.refused(), id + " refused");
+                Collections.shuffle(got, new Random(i));
             }
             for (JsonNode v : s.path("visits")) {
-                JsonNode d = v.get("clock_difference_ms");
-                long from = v.get("from").asLong();
-                long to = v.get("to").asLong();
-                assertEquals(v.get("covered").asBoolean(), !d.isNull() && confirmed.stream().anyMatch(
-                        c -> c.after() < from - d.asLong() && to + d.asLong() < c.before()), id + " " + v);
-                assertEquals(v.get("contains_rejected").asBoolean(), got.stream().anyMatch(r -> r.entry().equals("rejected")
-                        && r.time() != null && from <= r.time() && r.time() <= to), id + " " + v);
+                assertEquals(v.get("contains_rejected").asBoolean(), got.stream().flatMap(List::stream)
+                        .filter(m -> m.name().equals("Intake/EventTime") && !m.missing())
+                        .anyMatch(m -> v.get("from").asLong() <= (Long) m.value() && (Long) m.value() <= v.get("to").asLong()),
+                        id + " " + v);
             }
         }
     }
@@ -211,13 +198,14 @@ class QWireEventCasesTest {
 
     record M(String name, String type, Object value, boolean missing, Long time, boolean historical, Map<String, P> props) { }
 
-    /** E30, E31 and W22 for one DDATA. */
+    /** E30 to E32 and W22 for one DDATA. */
     private String judge(List<M> ms) {
         P kind = common(ms, "record_kind", "String");
         P stream = common(ms, "sample_stream", "String");
         P seq = common(ms, "sample_seq", "Int64");
         if (kind == null || stream == null || seq == null || (Long) seq.value() < 0 || (Long) seq.value() > MAX_SEQ
-                || kind.value().equals("declaration") || ms.stream().map(M::historical).distinct().count() != 1) {
+                || !UUID.matcher((String) stream.value()).matches() || kind.value().equals("declaration")
+                || ms.get(0).time() == null || ms.stream().map(M::time).distinct().count() != 1 || ms.stream().map(M::historical).distinct().count() != 1) {
             return "malformed";
         }
         if (ms.get(0).historical()) {
@@ -233,18 +221,25 @@ class QWireEventCasesTest {
             }
         }
         if (kind.value().equals("joining-result")) {
-            boolean ok = by.keySet().equals(members.keySet()) && ms.stream().allMatch(m -> m.type().equals(members.get(m.name())))
-                    && ms.get(0).time() != null && ms.stream().map(M::time).distinct().count() == 1;
+            boolean ok = by.keySet().equals(members.keySet()) && ms.stream().allMatch(m -> m.type().equals(members.get(m.name())));
             return ok ? "accepted" : "malformed";
         }
         if (kind.value().equals("intake-coverage")) {
             M entry = by.get("Intake/Entry");
-            Map<String, Boolean> table = entry == null || entry.missing() ? null : ENTRIES.get(entry.value());
-            boolean ok = table != null && by.keySet().equals(table.keySet()) && ms.stream().allMatch(m ->
-                    m.type().equals(INTAKE_TYPES.get(m.name())) && m.time() == null && (!m.missing() || table.get(m.name())));
+            if (entry == null || entry.missing() || !entry.type().equals("String")) {
+                return "malformed";
+            }
+            Map<String, Boolean> table = ENTRIES.get(entry.value());
+            if (table == null) {
+                return "not-understood";
+            }
+            M config = by.get("Intake/ConfigSha256");
+            boolean ok = by.keySet().equals(table.keySet()) && ms.stream().allMatch(m ->
+                    m.type().equals(INTAKE_TYPES.get(m.name())) && (!m.missing() || table.get(m.name())))
+                    && (config == null || ((String) config.value()).matches("[0-9a-f]{64}"));
             return ok ? "accepted" : "malformed";
         }
-        return "unknown-kind";
+        return "not-understood";
     }
 
     /** The property when every metric carries it with this type and one value, else null. */
@@ -267,49 +262,48 @@ class QWireEventCasesTest {
         }).collect(Collectors.toSet());
     }
 
-    /** One held record. entry: the intake entry, "result", or "" when it ends a run. time: server or event time. */
-    record Rec(String stream, long seq, String entry, Long time, long delay, Object content) { }
+    /** Numbers as "stream/number". */
+    record Shown(Set<String> missing, Set<String> conflict, Set<String> notUnderstood, int refused) { }
 
-    record Stretch(String stream, long after, long before) { }
-
-    /** E20 to E24, on the records held so far. */
-    private static List<Stretch> confirmed(List<Rec> got) {
-        TreeMap<String, TreeMap<Long, Set<Rec>>> streams = new TreeMap<>();
-        for (Rec r : got) {
-            streams.computeIfAbsent(r.stream(), s -> new TreeMap<>()).computeIfAbsent(r.seq(), s -> new HashSet<>()).add(r);
+    /** W23, E30, E31, E33: what the messages of one device show about their numbers. */
+    private Shown show(List<List<M>> got) {
+        Map<String, TreeMap<Long, Set<Set<M>>>> valid = new HashMap<>();
+        Set<String> notUnderstood = new TreeSet<>();
+        int refused = 0;
+        for (List<M> ms : got) {
+            String verdict = judge(ms);
+            if (verdict.equals("malformed")) {
+                refused++;
+                continue;
+            }
+            String stream = (String) ms.get(0).props().get("sample_stream").value();
+            long seq = (Long) ms.get(0).props().get("sample_seq").value();
+            valid.computeIfAbsent(stream, s -> new TreeMap<>()).computeIfAbsent(seq, s -> new HashSet<>()).add(content(ms));
+            if (verdict.equals("not-understood")) {
+                notUnderstood.add(stream + "/" + seq);
+            }
         }
-        List<Stretch> out = new ArrayList<>();
-        streams.forEach((stream, bySeq) -> {
-            List<Long> times = new ArrayList<>();
-            long delay = 0;
-            long next = -1;
-            for (var e : bySeq.entrySet()) {
-                Rec r = e.getValue().iterator().next();
-                boolean ends = e.getValue().size() > 1 || Set.of("", "opened", "lost").contains(r.entry())
-                        || r.entry().equals("rejected") && r.time() == null;
-                boolean value = !ends && r.entry().equals("through");
-                if (ends || e.getKey() != next || value && !times.isEmpty() && r.time() < times.get(times.size() - 1)) {
-                    close(stream, times, delay, out);
-                }
-                next = e.getKey() + 1;
-                if (value) {
-                    delay = r.delay();
-                    if (times.isEmpty() || r.time() > times.get(times.size() - 1)) {
-                        times.add(r.time());
-                    }
+        Set<String> missing = new TreeSet<>();
+        Set<String> conflict = new TreeSet<>();
+        valid.forEach((stream, bySeq) -> {
+            for (long q = 0; q < bySeq.lastKey(); q++) {
+                if (!bySeq.containsKey(q)) {
+                    missing.add(stream + "/" + q);
                 }
             }
-            close(stream, times, delay, out);
+            bySeq.forEach((q, contents) -> {
+                if (contents.size() > 1) {
+                    conflict.add(stream + "/" + q);
+                }
+            });
         });
-        return out;
+        return new Shown(missing, conflict, notUnderstood, refused);
     }
 
-    private static void close(String stream, List<Long> times, long delay, List<Stretch> out) {
-        int k = times.size();
-        if (k > 3 && times.get(k - 2) - delay > times.get(1)) {
-            out.add(new Stretch(stream, times.get(1), times.get(k - 2) - delay));
-        }
-        times.clear();
+    private static Set<String> numbers(JsonNode l) {
+        Set<String> out = new TreeSet<>();
+        l.forEach(n -> out.add(n.get("stream").asText() + "/" + n.get("seq").asLong()));
+        return out;
     }
 
     /** E28: one line for each key. */
@@ -319,7 +313,8 @@ class QWireEventCasesTest {
             JsonNode r = records.get(i);
             Map<String, String> content = new TreeMap<>();
             r.get("metrics").fields().forEachRemaining(e -> content.put(e.getKey(),
-                    e.getValue().isObject() ? "missing" : e.getValue().toString()));
+                    !e.getValue().isObject() ? e.getValue().toString()
+                            : e.getKey().equals("IsPartial") ? "false" : "missing"));
             keys.computeIfAbsent(r.get("device").asText() + "/" + r.get("metrics").get("ResultId").asText(), k -> new HashMap<>())
                     .computeIfAbsent(content, c -> new HashSet<>()).add(i);
         }
@@ -335,47 +330,6 @@ class QWireEventCasesTest {
     }
 
     // --- reading the file, and the wire ---
-
-    private Rec record(JsonNode r) throws Exception {
-        JsonNode v = r.get("metrics");
-        String kind = r.get("record_kind").asText();
-        String entry = v.path("Intake/Entry").asText();
-        boolean known = kind.equals("joining-result") || ENTRIES.containsKey(entry);
-        if (known) {   // a record of a sequence is a message too, and only the one that says so is malformed
-            assertEquals(r.path("malformed").asBoolean() ? "malformed" : "accepted", judge(roundTrip(message(r))), r.toString());
-        }
-        Long time = r.has("time") ? (Long) r.get("time").asLong()
-                : v.path("Intake/ServerTime").isNumber() ? (Long) v.get("Intake/ServerTime").asLong()
-                : v.path("Intake/EventTime").isNumber() ? (Long) v.get("Intake/EventTime").asLong() : null;
-        boolean usable = known && !r.path("malformed").asBoolean();
-        return new Rec(r.get("stream").asText(), r.get("seq").asLong(), !usable ? "" : entry.isEmpty() ? "result" : entry,
-                time, v.path("Intake/EventDelayMs").asLong(), r);
-    }
-
-    /** A record of a sequence as a live message: the shared properties and the declared types are filled in. */
-    private List<M> message(JsonNode r) {
-        List<M> out = new ArrayList<>();
-        r.get("metrics").fields().forEachRemaining(e -> {
-            Map<String, P> p = new HashMap<>();
-            p.put("record_kind", new P("String", r.get("record_kind").asText()));
-            p.put("sample_stream", new P("String", cases.get("streams").get(r.get("stream").asText()).asText()));
-            p.put("sample_seq", new P("Int64", r.get("seq").asLong()));
-            boolean missing = e.getValue().isObject();
-            if (missing) {
-                p.put("missing_reason", new P("String", e.getValue().get("missing_reason").asText()));
-            }
-            String type = members.getOrDefault(e.getKey(), INTAKE_TYPES.get(e.getKey()));
-            out.add(new M(e.getKey(), type, missing ? null : value(type, e.getValue()), missing,
-                    r.has("time") ? (Long) r.get("time").asLong() : null, false, p));
-        });
-        return out;
-    }
-
-    private static List<Stretch> stretches(JsonNode l) {
-        List<Stretch> out = new ArrayList<>();
-        l.forEach(c -> out.add(new Stretch(c.get("stream").asText(), c.get("after").asLong(), c.get("before").asLong())));
-        return out;
-    }
 
     private static List<M> plain(JsonNode metrics) {
         List<M> out = new ArrayList<>();
@@ -444,12 +398,12 @@ class QWireEventCasesTest {
     }
 
     private static String contract() throws Exception {
-        return Files.readString(DIR.resolve("q-wire-event.md")).replace("\r\n", "\n");
+        return Files.readString(DIR.resolve("q-wire-event-v2.md")).replace("\r\n", "\n");
     }
 
     private static JsonNode read() {
         try {
-            return new ObjectMapper().readTree(DIR.resolve("q-wire-event-v1-cases.json").toFile());
+            return new ObjectMapper().readTree(DIR.resolve("q-wire-event-v2-cases.json").toFile());
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }

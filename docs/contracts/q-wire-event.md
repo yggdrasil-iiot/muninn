@@ -3,13 +3,10 @@
 ## Status
 
 - Version: 1
-- Accepted: 2026-12-25. No code implements it yet.
-- Written: 2026-12-25. Reviewed three times by two advisors on the same day. After the first review, the coverage rules were replaced. After the second review, they were corrected. After the third review, the server conditions were completed.
-- Owner: `muninn` (the producer).
-- Consumers: `vor`, the `forseti` bridge and engine, the `sparkplug-governance-lab` JSON bridge, `muninn-confirm`.
-- Base: `q-wire.md` (v1, W1 to W8) and `q-wire-v2.md` (W9 to W24). Neither file is changed. The table "Which Q-wire rules apply" says which of their rules hold here.
-- Design: `../design/2026-12-25-joining-result-events.md`.
-- Change rule: a change to a field or a rule of this file is a new version.
+- Superseded on 2026-12-25 by version 2 (`q-wire-event-v2.md`). Do not implement this file. No code implements it.
+- It stays as the record of an experiment with rules that confirm a time when no result is missing. Those rules hold only under the server conditions in "Limits and open points". No real controller has been tested.
+- It does not follow Sparkplug 3.0 in one point: `DBIRTH` metrics and `Intake/` metrics have no timestamp. Version 2 corrects this.
+- Its test cases are in the repository history at commit `d24442d`.
 
 ## Why
 
