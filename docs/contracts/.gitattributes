@@ -1,0 +1,2 @@
+# Consumers pin the SHA-256 of this file.
+*.json -text
