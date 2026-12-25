@@ -1,12 +1,13 @@
-# Q-wire v2 (draft): sample numbers and replayed samples
+# Q-wire v2: sample numbers and replayed samples
 
 ## Status
 
-- Version: 2, draft. Implemented and merged in `muninn`, `vor`, and the `forseti` bridge on 2026-12-25; the contract itself is still a draft.
-- Date: 2026-12-24
+- Version: 2
+- Accepted: 2026-12-25. Implemented and merged in `yggdrasil-iiot/muninn#20`, `yggdrasil-iiot/vor#31` and `yggdrasil-iiot/forseti#65`. Two consumer behaviours differ from the rules; see "Known deviations".
+- Change rule: a change to a field or a rule of this file is a new version.
 - Owner: `muninn` (the producer)
 - Consumers: `vor`, the `forseti` bridge, the `sparkplug-governance-lab` JSON bridge
-- Base: `q-wire.md` (v1) stays in force unchanged, W1 to W8 included. This file only adds rules. Consumers pin the SHA-256 of `q-wire.md`, so v1 is not edited while v2 is a draft.
+- Base: `q-wire.md` (v1) stays in force unchanged, W1 to W8 included. This file only adds rules. Consumers pin the SHA-256 of `q-wire.md`, so v1 is not edited.
 
 ## Why
 
@@ -61,18 +62,18 @@
 
 ## Consumers
 
-| consumer | today | what it must add |
+| consumer | what v2 requires of it | state |
 | --- | --- | --- |
-| `vor` | `src/vor/stream.py` does not read `is_historical`, so a replayed value would replace the cached current value. It ends the session on any `NDEATH` without comparing `bdSeq`. | Check `seq` of a replayed message and do not cache it (W24). Ignore an `NDEATH` whose `bdSeq` is not that of the current session, because a reconnecting edge can have the Will of its old connection arrive after the new birth. |
-| `forseti` bridge | Reads neither `is_historical` nor the new properties. Fills `definitionSha256` from the current birth and uses each message's event time as the last event time of the connection. | Refuse malformed messages (W22). Carry `sample_stream`, `sample_seq`, and `is_historical` into the record it writes. Do not use the time of a replayed message as the last event time or as a bound of a `seq-gap`; a `seq-gap` followed by a replayed message waits for the next live message with a time. |
-| `sparkplug-governance-lab` JSON bridge | Already skips metrics with `is_historical = true`. | Nothing for replay. Its published fields do not change. |
+| `vor` | Check `seq` of a replayed message and do not cache it (W24). Ignore an `NDEATH` whose `bdSeq` is not that of the current session, because a reconnecting edge can have the Will of its old connection arrive after the new birth. | Merged. After Vor itself was disconnected, any `NDEATH` ends the session until the next birth, because Vor may have missed a newer birth. It keeps no record of a malformed message (see "Known deviations"). |
+| `forseti` bridge | Refuse malformed messages (W22). Carry `sample_stream`, `sample_seq`, and `is_historical` into the record it writes. Do not use the time of a replayed message as the last event time or as a bound of a `seq-gap`. A `seq-gap` followed by a replayed message waits for the next live message with a time. | Merged. |
+| `sparkplug-governance-lab` JSON bridge | Skip metrics with `is_historical = true`. Its published fields do not change. | Did so before v2. |
 
-`forseti` also needs a rule that uses the numbers to give replayed samples back to a visit. That rule belongs to `forseti` and is not part of this contract.
+`forseti` also has a rule that uses the numbers to give replayed samples back to a visit (S12); that rule belongs to `forseti` and is not part of this contract.
 
 ## Rollout order
 
-1. `vor` and the `forseti` bridge add their consumer changes.
-2. Muninn turns v2 on.
+1. Deploy versions of `vor` and the `forseti` bridge that implement this file.
+2. Turn v2 on in Muninn.
 
 A v1 consumer ignores properties it does not know, but one that also ignores `is_historical` takes a replayed value for the current value. Replay stays off until every consumer of current values on that broker honours W24.
 
@@ -95,8 +96,13 @@ Producer and consumers share no code. Each side builds its own payloads from thi
 | replayed value or replayed missing metric for a key with a current value | the current value is unchanged |
 | v2 off | output equal to the v1 encoding of the same samples and timestamps |
 
-## Open before acceptance
+## Known deviations
 
-- The producer, `vor` and the bridge implement this file on unmerged branches, and `scripts/reconnect_trial.py` runs them together. The evidence rules (W18 to W21) are in the Forseti engine and its Python oracle on an unmerged branch.
-- The properties make messages larger. A Tahu 1.0.14 encoding of 20 `Double` metrics is 2,059 bytes in v1, 3,739 bytes live in v2 and 5,559 bytes replayed in v2, with the largest `sample_seq`. One Forseti bridge took 2,000 live messages of 20 `Double` metrics per second on a development PC (`../design/2026-12-24-reconnect-store-forward.md`); no field network was measured.
-- The fields were encoded and decoded once with Tahu 1.0.14 and decoded once with the `vor` decoder, for one metric with a value and one missing metric. This is not the contract test above.
+The rules above stay as written, but the merged consumers differ from them in two places.
+
+- W22: `vor` uses no value of a malformed message and still counts its `seq`, but it does not record the message as refused.
+- W23: the Forseti engine voids a number when its messages claim different times or when every sample is in conflict. When only some samples conflict and the times agree, it drops those samples and still counts the number as delivered. W23 says that neither message is evidence for the number.
+
+## Limits
+
+- The properties make messages larger. A Tahu 1.0.14 encoding of 20 `Double` metrics is 2,059 bytes in v1, 3,739 bytes live in v2 and 5,559 bytes replayed in v2, with the largest `sample_seq`. One Forseti bridge took 2,000 live messages of 20 `Double` metrics per second on a development PC (`../design/2026-12-24-reconnect-store-forward.md`). No field network was measured.

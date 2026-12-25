@@ -60,7 +60,7 @@ public final class SparkplugCodec {
     /** Q-wire v1 missing reason (String); only on {@code is_null} metrics. */
     public static final String MISSING_REASON = "missing_reason";
 
-    /** Q-wire v2 (draft, {@code docs/contracts/q-wire-v2.md}): the stream of the sample (String), its number in it
+    /** Q-wire v2 ({@code docs/contracts/q-wire-v2.md}): the stream of the sample (String), its number in it
      *  (Int64) and, on a replayed sample only, the SHA-256 of the definition it was read under (String). */
     public static final String SAMPLE_STREAM = "sample_stream";
     public static final String SAMPLE_SEQ = "sample_seq";
