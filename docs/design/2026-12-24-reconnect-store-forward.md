@@ -4,7 +4,7 @@
 - 작성일: 2026-12-24
 - 기준: muninn `9796df1`, Sparkplug B 3.0.0
 - 범위: `feed --session --hierarchy`. 단발 실행과 NDATA 구성은 바꾸지 않는다.
-- 와이어 형식: `../contracts/q-wire-v2.md`(초안)
+- 와이어 형식: `../contracts/q-wire-v2.md`
 - 근거 시험: `2026-12-24-reconnect-preflight.md`
 
 ## 1. 목표와 보장 범위
@@ -240,7 +240,7 @@ stateDiagram-v2
 2. 감지 여유를 정해야 한다. 기본값은 3×keepalive(기본 20초)+90초=150초다. 90초는 keepalive가 60초인 Primary Host가 사라졌을 때 브로커가 알아차리는 시간(1.5배)이다. 현장의 호스트 keepalive가 더 길면 `--detect-margin`으로 늘린다.
 3. `--replay-batch` 20개, 재연결 대기 1~30초, 확인 재시도 30초는 현장 측정 근거가 없는 시작값이다.
 4. 매 주기 `fsync`의 부하를 받아들일지 정해야 한다. 개발 PC에서 잰 값은 13절에 있고 현장 장비에서는 재지 않았다.
-5. v2 속성으로 늘어나는 메시지 크기를 받아들일지 정해야 한다.
+5. 2026-12-25에 Q-wire v2를 확정하면서 v2 속성으로 늘어나는 메시지 크기를 받아들였다. 현장 네트워크에서는 재지 않았다.
 6. 2026-12-24에 브로커의 구독자별 대기열 크기(`max-queue-size`)는 브리지 하나에 에지 약 240개까지 200,000으로 정했다. 현장에서 잰 값이 아니라 시작값이다. 항목 1의 값이면 모든 에지가 함께 끊겼다가 복구될 때 에지당 최대 약 790개가 몰린다. 브리지가 하나도 처리하지 못한다고 보면 에지 수×790이 필요하다. 규모 측정에서도 쓴 200,000은 약 250개 에지까지 감당한다. 재전송 중에는 에지당 초당 최대 21개를 보낸다. 브리지 하나의 처리량은 멤버 5개에서 초당 약 5,000건, 멤버 20개에서 초당 약 3,350건이었다. 멤버 20개에서는 약 160개 에지부터 처리가 밀려 실시간 지연이 늘지만, 240개까지는 대기열이 받아 유실되지 않았다. 200,000개가 모두 5,559바이트 재전송 메시지로 차면 약 1.1 GB다. HiveMQ 기본값으로는 에지 100개의 30초 단절도 감당하지 못했다.
 
 ### 이후 수정한 기존 결함
@@ -250,7 +250,7 @@ stateDiagram-v2
 ## 13. 근거
 
 - 코드: `EdgeSession.java`, `PahoTransport.java`, `SparkplugCodec.java`, `OpcUaInstanceBrowser.java`, `scripts/run-muninn-gate.sh`의 `BROKER-LOSS`
-- 계약: `docs/contracts/q-wire.md` v1, `docs/contracts/q-wire-v2.md` 초안
+- 계약: `docs/contracts/q-wire.md` v1, `docs/contracts/q-wire-v2.md`
 - 소비자: vor `src/vor/stream.py`, forseti `BridgeCore.java`·`KafkaSink.java`·`MqttSource.java`, forseti 설계서 `docs/superpowers/specs/2026-11-05-forseti-design.md`
 - lab: `sparkplug-governance-lab` `SfEdgeNode.java`, `JsonBridgeCore.java`
 - Sparkplug 3.0.0 원문: [운영 동작](https://github.com/eclipse-sparkplug/sparkplug/blob/master/specification/src/main/asciidoc/chapters/Sparkplug_5_Operational_Behavior.adoc), [페이로드](https://github.com/eclipse-sparkplug/sparkplug/blob/master/specification/src/main/asciidoc/chapters/Sparkplug_6_Payloads.adoc)

@@ -5,7 +5,7 @@
 - Version: 1
 - Date: 2026-12-24
 - Owner: muninn
-- State: implemented and merged on 2026-12-25, not released.
+- State: accepted on 2026-12-25. Implemented and merged in `yggdrasil-iiot/muninn#20`. No versioned jar has been released. A change to the message or to a rule is a new version.
 - Producer: `muninn-confirm` in `confirm/`. It is its own Maven project and jar. It shares no code with `muninn.jar`, because Muninn runs at the edge and must not carry a Kafka client.
 - Consumer: Muninn with `--reconnect --store ... --confirm`.
 - Dependencies: Q-wire v2 (`q-wire-v2.md`, `sample_stream` and `sample_seq`) and the Forseti bridge's public topics `ot.messages` and `ot.dead-letter`.
