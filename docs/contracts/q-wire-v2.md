@@ -2,7 +2,7 @@
 
 ## Status
 
-- Version: 2, draft. Implemented on branches of `muninn`, `vor` and the `forseti` bridge, not merged and not accepted.
+- Version: 2, draft. Implemented and merged in `muninn`, `vor`, and the `forseti` bridge on 2026-12-25; the contract itself is still a draft.
 - Date: 2026-12-24
 - Owner: `muninn` (the producer)
 - Consumers: `vor`, the `forseti` bridge, the `sparkplug-governance-lab` JSON bridge

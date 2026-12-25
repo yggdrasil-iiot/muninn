@@ -94,4 +94,23 @@ class SparkplugCodecTest {
         assertEquals("spBv1.0/g/DBIRTH/e/site:line",
                 MqttPublisher.topic("g", "DBIRTH", "e", "site:line"));
     }
+
+    /** Milo hands UInt32 over as UInteger and DateTime as its own class; Tahu takes neither. */
+    @Test
+    void uint32AndDateTimeAsMiloReadsThemReachTheWire() throws Exception {
+        java.util.Date at = new java.util.Date(1_700_000_000_000L);
+        List<SampledMember> read = List.of(
+                new SampledMember("count", MetricDataType.UInt32,
+                        org.eclipse.milo.opcua.stack.core.types.builtin.unsigned.Unsigned.uint(4_000_000_000L), 0L, 1L, 2L),
+                new SampledMember("at", MetricDataType.DateTime,
+                        new org.eclipse.milo.opcua.stack.core.types.builtin.DateTime(at), 0L, 1L, 2L));
+
+        for (SparkplugBPayload p : List.of(SparkplugCodec.buildNdata(read, 1), SparkplugCodec.buildDbirth(read, 1),
+                SparkplugCodec.buildDdata(read, 1))) {
+            List<Metric> got = new SparkplugBPayloadDecoder()
+                    .buildFromByteArray(new SparkplugBPayloadEncoder().getBytes(p, false), null).getMetrics();
+            assertEquals(4_000_000_000L, got.get(0).getValue());
+            assertEquals(at, got.get(1).getValue());
+        }
+    }
 }
