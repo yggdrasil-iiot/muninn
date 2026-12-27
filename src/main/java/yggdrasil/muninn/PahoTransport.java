@@ -57,6 +57,7 @@ public final class PahoTransport implements ReconnectSession.Link, MqttCallback 
         o.setCleanSession(true);
         o.setWill(willTopic, willPayload, 1, false);
         o.setKeepAliveInterval(keepAliveS);
+        LateHangUpSockets.use(o, broker);
         client = new MqttClient(broker, clientId, new MemoryPersistence());
         client.setCallback(this);
         client.connect(o);

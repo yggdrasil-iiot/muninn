@@ -55,7 +55,7 @@ public final class ConfirmMain {
     private long mqttRetryAt;
     private long mqttWait = 1_000;
 
-    private ConfirmMain(Map<String, String> args) {
+    ConfirmMain(Map<String, String> args) {
         this.args = args;
         this.messages = args.getOrDefault("messages-topic", "ot.messages");
         this.deadLetters = args.getOrDefault("dead-letter-topic", "ot.dead-letter");
@@ -232,19 +232,20 @@ public final class ConfirmMain {
         }
     }
 
-    private void connectMqtt() throws MqttException {
+    void connectMqtt() throws MqttException {
         mqtt = new MqttClient(args.get("mqtt"), args.getOrDefault("client-id", "muninn-confirm"),
                 new MemoryPersistence());
         MqttConnectOptions o = new MqttConnectOptions();
         o.setCleanSession(true);
         o.setConnectionTimeout(5);
+        LateHangUpSockets.use(o, args.get("mqtt"));
         mqtt.connect(o);
         mqtt.setTimeToWait(5_000);
         mqttWait = 1_000;
         log("confirming on " + args.get("mqtt"));
     }
 
-    private void dropMqtt() {
+    void dropMqtt() {
         MqttClient c = mqtt;
         mqtt = null;
         if (c == null) {

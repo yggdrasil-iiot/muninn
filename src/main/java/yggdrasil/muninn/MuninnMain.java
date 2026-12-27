@@ -433,6 +433,7 @@ public final class MuninnMain {
         MqttClient client = new MqttClient(mqttUrl, "muninn-host", new MemoryPersistence());
         MqttConnectOptions o = new MqttConnectOptions();
         o.setCleanSession(true);
+        LateHangUpSockets.use(o, mqttUrl);
         client.connect(o);
         client.publish(topic, payload, 1, retained);
         client.disconnect();

@@ -17,6 +17,7 @@ public final class MqttPublisher {
     public MqttPublisher(String broker, String edge) throws Exception {
         MqttConnectOptions o = new MqttConnectOptions();
         o.setCleanSession(true);
+        LateHangUpSockets.use(o, broker);
         client = new MqttClient(broker, "muninn-edge-" + edge, new MemoryPersistence());
         client.connect(o);
     }
