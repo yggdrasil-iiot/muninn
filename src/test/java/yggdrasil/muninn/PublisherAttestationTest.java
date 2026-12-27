@@ -254,6 +254,23 @@ class PublisherAttestationTest {
         assertTrue(e.getMessage().contains("default must be"), e.getMessage());
     }
 
+    /** One registry holds the grants of every role, so the rules of the others must not stop Muninn from reading its own. */
+    @Test
+    void grantsOfTheOtherRolesDoNotRefuseThePolicy(@TempDir Path registry) throws Exception {
+        signedPublication(registry, keyPair());
+        Path policy = registry.resolve("identity").resolve("activation-policy.json");
+        String own = Files.readString(policy), others = "";
+        for (String action : new String[] {"activate", "approve", "break_glass_approve", "propose_command", "approve_command", "attest_work_order"}) {
+            others += "{\"id\":\"" + action + "\",\"principal\":\"holder-of-" + action + "\",\"action\":\"" + action + "\"},";
+        }
+        Files.writeString(policy, own.replace("\"rules\":[", "\"rules\":[" + others));
+        ProvenanceVerifier.verify(registry, REF, VERSION, true);
+        Files.writeString(policy, own.replace("\"rules\":[", "\"rules\":[" + others.replace("attest_work_order", "attest_anything")));
+        ProvenanceException e = assertThrows(ProvenanceException.class,
+                () -> ProvenanceVerifier.verify(registry, REF, VERSION, true));
+        assertTrue(e.getMessage().contains("known action"), e.getMessage());
+    }
+
     @Test
     void aStatementForAnotherKindIsRefused(@TempDir Path registry) throws Exception {
         KeyPair kp = keyPair();
