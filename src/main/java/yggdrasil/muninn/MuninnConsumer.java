@@ -61,6 +61,7 @@ public final class MuninnConsumer implements MqttCallback {
 
         MqttConnectOptions o = new MqttConnectOptions();
         o.setCleanSession(true);
+        LateHangUpSockets.use(o, broker);
         sub = new MqttClient(broker, "muninn-observer", new MemoryPersistence());
         sub.setCallback(this);
         sub.connect(o);
