@@ -8,7 +8,7 @@ The file adds no rule. When the file and the contract differ, the contract is ri
 
 The file says what a message means, not its bytes. Each side builds its own payloads from it with its own code, as the contract asks. No code is shared.
 
-Muninn does not send these records yet. No consumer reads them yet.
+Muninn sends these records only with `--joining-results`, which is for tests. `vor`, the `sparkplug-governance-lab` JSON bridge, and `forseti` read them and test these cases with their own code.
 
 ## How to use it
 

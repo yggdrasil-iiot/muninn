@@ -36,9 +36,21 @@ public record SampledMember(String name, MetricDataType type, Object value,
     /** A value arrived whose type does not match the declared datatype. */
     public static final String TYPE_MISMATCH = "type-mismatch";
 
-    /** Every missing reason of the Q-wire v1 table. */
-    public static final Set<String> REASONS =
-            Set.of(READ_FAILED, READ_TIMEOUT, STATUS_ABSENT, VALUE_ABSENT, TYPE_MISMATCH);
+    /** Q-wire event v2: the server did not send the item. */
+    static final String NOT_PROVIDED = "not-provided";
+
+    /** Q-wire event v2: more than one item matches the configured selection. */
+    static final String AMBIGUOUS = "ambiguous";
+
+    /** Q-wire event v2: the unit is absent or is not the configured one. */
+    static final String UNIT_MISMATCH = "unit-mismatch";
+
+    /** Q-wire event v2: a DBIRTH declares the metric; there is no record behind it. */
+    static final String NO_RECORD = "no-record";
+
+    /** Every missing reason of the Q-wire v1 table, then those of Q-wire event v2. */
+    public static final Set<String> REASONS = Set.of(READ_FAILED, READ_TIMEOUT, STATUS_ABSENT, VALUE_ABSENT,
+            TYPE_MISMATCH, NOT_PROVIDED, AMBIGUOUS, UNIT_MISMATCH, NO_RECORD);
 
     public SampledMember {
         if (missingReason == null) {

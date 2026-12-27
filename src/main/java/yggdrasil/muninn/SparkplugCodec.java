@@ -66,6 +66,9 @@ public final class SparkplugCodec {
     public static final String SAMPLE_SEQ = "sample_seq";
     public static final String DEFINITION_SHA256 = "definition_sha256";
 
+    /** Q-wire event v2 ({@code docs/contracts/q-wire-event-v2.md}): what kind of record the metric belongs to. */
+    static final String RECORD_KIND = "record_kind";
+
     static final int QUALITY_GOOD = 192;
     static final int QUALITY_BAD = 0;
     static final int QUALITY_STALE = 500;
@@ -144,6 +147,16 @@ public final class SparkplugCodec {
         return buildSamples(conformant, seq);
     }
 
+    /** DBIRTH of a joining device (Q-wire event v2, E2): declarations only, never an earlier result. */
+    static SparkplugBPayload buildJoiningDbirth(List<SampledMember> declared, long seq) throws Exception {
+        SparkplugBPayload p = buildSamples(declared, seq);
+        for (Metric m : p.getMetrics()) {
+            m.getProperties().setProperty(RECORD_KIND,
+                    new PropertyValue<>(PropertyDataType.String, JoiningRecords.DECLARATION_KIND));
+        }
+        return p;
+    }
+
     /** DDATA at the given {@code seq} carrying one metric per conformant sample. */
     public static SparkplugBPayload buildDdata(List<SampledMember> conformant, long seq) throws Exception {
         return buildSamples(conformant, seq);
@@ -159,6 +172,9 @@ public final class SparkplugCodec {
             PropertySet s = m.getProperties();
             s.setProperty(SAMPLE_STREAM, new PropertyValue<>(PropertyDataType.String, r.stream()));
             s.setProperty(SAMPLE_SEQ, new PropertyValue<>(PropertyDataType.Int64, r.seq()));
+            if (r.kind() != null) {
+                s.setProperty(RECORD_KIND, new PropertyValue<>(PropertyDataType.String, r.kind()));
+            }
             if (replay) {
                 s.setProperty(DEFINITION_SHA256, new PropertyValue<>(PropertyDataType.String, r.definitionSha256()));
                 m.setHistorical(true);

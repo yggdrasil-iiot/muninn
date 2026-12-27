@@ -36,6 +36,8 @@ import org.eclipse.tahu.message.model.SparkplugBPayload;
  *       while others are being confirmed. No confirmations at all means that the consumers are down,
  *       and nothing is repeated into the void.</li>
  * </ul>
+ *
+ * <p>With an {@link EventSource} the same session carries records of events (Q-wire event v2) instead of samples.
  */
 final class ReconnectSession {
 
@@ -48,6 +50,27 @@ final class ReconnectSession {
     @FunctionalInterface
     interface LinkFactory {
         Link open(Consumer<EdgeSession.Event> events, Consumer<byte[]> confirmations) throws Exception;
+    }
+
+    /**
+     * Records that exist because something happened, instead of one per read cycle (Q-wire event v2). The session numbers
+     * and stores them; while one cannot be stored, nothing after it is stored or sent (E4). Session thread only.
+     */
+    interface EventSource {
+        /** The definition of the coming records; refused when they cannot fill it. */
+        void use(UdtDefinition d) throws ProvenanceException;
+
+        /** The next record, or null when there is none. */
+        Content next(long mono);
+
+        /** The record of the last {@link #next} is on disk. */
+        void stored(long mono);
+
+        /** The declarations of the DBIRTH. */
+        List<SampledMember> birth(long at);
+    }
+
+    record Content(String kind, List<SampledMember> members) {
     }
 
     /**
@@ -90,6 +113,8 @@ final class ReconnectSession {
     private static final long SAVE_CONFIRMED_MS = 5_000;
     /** Between attempts to read stored samples, or to save the store's state, after a disk error. */
     private static final long DISK_RETRY_MS = 5_000;
+    /** How long a stop may still store records that wait. */
+    private static final long LAST_TAKE_OVER_MS = 2_000;
 
     private final LinkFactory links;
     private final EdgeSession.Verifier verifier;
@@ -140,9 +165,28 @@ final class ReconnectSession {
     private long unbornAnswered = -1;
     private String lastSampleError;
 
+    /** Null in the sampling mode. */
+    private final EventSource source;
+    /** The next record of {@link #source}, numbered but not on disk yet. */
+    private SampleRecord pending;
+    private String lastStoreError;
+
+    /** A session of event records; {@code o.periodMs()} is how often they are taken over. */
+    ReconnectSession(LinkFactory links, EdgeSession.Verifier verifier, EventSource source, String group, String edge,
+            EdgeSession.Birth first, SampleStore store, Options options) throws ProvenanceException {
+        this(links, verifier, null, java.util.Objects.requireNonNull(source), group, edge, first,
+                java.util.Objects.requireNonNull(store), options);
+    }
+
     /** @param store null to number the samples only */
     ReconnectSession(LinkFactory links, EdgeSession.Verifier verifier, EdgeSession.Sampler sampler, String group,
             String edge, EdgeSession.Birth first, SampleStore store, Options options) throws ProvenanceException {
+        this(links, verifier, sampler, null, group, edge, first, store, options);
+    }
+
+    private ReconnectSession(LinkFactory links, EdgeSession.Verifier verifier, EdgeSession.Sampler sampler,
+            EventSource source, String group, String edge, EdgeSession.Birth first, SampleStore store, Options options)
+            throws ProvenanceException {
         if (first.device() == null) {
             throw new IllegalArgumentException("sample numbers need a device");
         }
@@ -150,6 +194,7 @@ final class ReconnectSession {
         this.device = first.device();
         this.verifier = verifier;
         this.sampler = sampler;
+        this.source = source;
         this.group = group;
         this.edge = edge;
         this.store = store;
@@ -341,6 +386,10 @@ final class ReconnectSession {
     }
 
     private void stop() {
+        if (source != null) {
+            // What was received goes to disk; whatever is not confirmed is sent again after the next start.
+            takeOver(mono() + LAST_TAKE_OVER_MS);
+        }
         if (state == State.LIVE || state == State.WAITING_HOST) {
             close();
         } else if (link != null) {
@@ -362,7 +411,10 @@ final class ReconnectSession {
 
     // --- birth ------------------------------------------------------------------------------------
 
-    private void use(EdgeSession.Birth b) {
+    private void use(EdgeSession.Birth b) throws ProvenanceException {
+        if (source != null) {
+            source.use(b.definition());
+        }
         birth = b;
         definitionSha256 = Sha256.hex(b.definitionBytes());
     }
@@ -386,15 +438,16 @@ final class ReconnectSession {
             state = State.BACKOFF;
             return 1;
         }
-        List<SampledMember> now = sample();
+        List<SampledMember> now = source == null ? sample() : null;
         long at = mono();
         try {
             seq = 0;
             bornAt = System.currentTimeMillis();
             link.publish(topic("NBIRTH", null),
                     encode(SparkplugCodec.buildSessionNbirth(birth.definitionBytes(), bdSeq)), 0);
-            link.publish(topic("DBIRTH", birth.device()),
-                    encode(SparkplugCodec.buildDbirth(now, nextSeq())), 0);
+            link.publish(topic("DBIRTH", birth.device()), encode(source == null
+                    ? SparkplugCodec.buildDbirth(now, nextSeq())
+                    : SparkplugCodec.buildJoiningDbirth(source.birth(bornAt), nextSeq())), 0);
         } catch (Exception e) {
             broken("birth failed: " + e.getMessage(), at);
             return null;
@@ -439,7 +492,49 @@ final class ReconnectSession {
                 .toList();
     }
 
+    /** Numbers, stores and sends the records that wait, one after the other, at most until {@code until}. */
+    private void takeOver(long until) {
+        for (boolean first = true; first || mono() < until; first = false) {
+            if (pending == null) {
+                Content c = source.next(mono());
+                if (c == null) {
+                    return;
+                }
+                pending = new SampleRecord(stream, nextNumber, System.currentTimeMillis(), definitionSha256,
+                        birth.device(), c.members(), c.kind());
+            }
+            SampleStore.Entry e;
+            try {
+                e = store.append(pending, mono());
+            } catch (IOException x) {
+                String why = String.valueOf(x.getMessage());
+                if (!why.equals(lastStoreError)) {
+                    log("record " + nextNumber + " not stored, nothing is sent before it is: " + why);
+                    lastStoreError = why;
+                }
+                return;
+            }
+            if (lastStoreError != null) {
+                log("storing again");
+                lastStoreError = null;
+            }
+            SampleRecord r = pending;
+            pending = null;
+            nextNumber++;
+            cycles++;
+            source.stored(mono());
+            if (state == State.LIVE && sendable(e)) {
+                send(r, false, e);
+            }
+        }
+    }
+
     private void cycle() throws Exception {
+        if (source != null) {
+            takeOver(nextSample);
+            keepStore();
+            return;
+        }
         long readAt = System.currentTimeMillis();
         List<SampledMember> members = sample();
         if (!members.isEmpty()) {
@@ -457,6 +552,10 @@ final class ReconnectSession {
                 send(r, false, e);
             }
         }
+        keepStore();
+    }
+
+    private void keepStore() {
         if (store != null) {
             if (state == State.LIVE) {
                 retryUnconfirmed();

@@ -199,7 +199,7 @@ class QWireEventCasesTest {
     record M(String name, String type, Object value, boolean missing, Long time, boolean historical, Map<String, P> props) { }
 
     /** E30 to E32 and W22 for one DDATA. */
-    private String judge(List<M> ms) {
+    String judge(List<M> ms) {
         P kind = common(ms, "record_kind", "String");
         P stream = common(ms, "sample_stream", "String");
         P seq = common(ms, "sample_seq", "Int64");
@@ -377,7 +377,10 @@ class QWireEventCasesTest {
             }
             b.addMetric(x);
         }
-        byte[] raw = new SparkplugBPayloadEncoder().getBytes(b.createPayload(), false);
+        return decode(new SparkplugBPayloadEncoder().getBytes(b.createPayload(), false));
+    }
+
+    static List<M> decode(byte[] raw) throws Exception {
         SparkplugBProto.Payload proto = SparkplugBProto.Payload.parseFrom(raw);
         SparkplugBPayload payload = new SparkplugBPayloadDecoder().buildFromByteArray(raw, null);
         List<M> out = new ArrayList<>();

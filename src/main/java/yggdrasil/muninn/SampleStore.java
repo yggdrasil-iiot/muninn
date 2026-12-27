@@ -273,7 +273,7 @@ final class SampleStore implements AutoCloseable {
 
     private Entry index(SampleRecord r, long appendedAt, Segment s, int offset, int length) {
         SampleRecord small = new SampleRecord(intern(r.stream()), r.seq(), r.readAt(), intern(r.definitionSha256()),
-                intern(r.device()), List.of());
+                intern(r.device()), List.of(), r.kind());
         Entry e = new Entry(nextOrdinal++, small, appendedAt, s, offset, length);
         entries.add(e);
         streams.merge(e.stream, 1, Integer::sum);

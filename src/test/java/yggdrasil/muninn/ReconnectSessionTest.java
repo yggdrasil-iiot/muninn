@@ -46,6 +46,8 @@ class ReconnectSessionTest {
 
     static final class Broker implements ReconnectSession.LinkFactory {
         final List<Got> got = new ArrayList<>();
+        /** The bytes of each message in {@link #got}. */
+        final List<byte[]> raw = new ArrayList<>();
         final List<Long> wills = new ArrayList<>();
         final List<String> subscriptions = new ArrayList<>();
         boolean up = true;
@@ -113,6 +115,7 @@ class ReconnectSessionTest {
                             data ? (Long) m.getProperties().getPropertyValue("sample_seq").getValue() : null,
                             Boolean.TRUE.equals(m.isHistorical()), m.getValue(), Boolean.TRUE.equals(m.isNull()),
                             p.getTimestamp().getTime()));
+                    raw.add(payload);
                 }
             }
 
