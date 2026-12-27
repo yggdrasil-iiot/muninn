@@ -26,7 +26,7 @@ final class ActivationPolicy {
 
     static final String FILE = "activation-policy.json";
     private static final Set<String> ACTIONS = Set.of("activate", "approve", "break_glass_approve", "publish",
-            "propose_command", "approve_command");
+            "propose_command", "approve_command", "attest_work_order");
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private record Rule(String id, String principal, String action, String target, String kind, String ref) {
