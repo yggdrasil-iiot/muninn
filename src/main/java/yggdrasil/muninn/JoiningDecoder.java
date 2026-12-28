@@ -27,7 +27,8 @@ final class JoiningDecoder {
     sealed interface Outcome {
     }
 
-    record Result(long time, List<SampledMember> members) implements Outcome {
+    /** @param unused how many measured values no member of the definition takes */
+    record Result(long time, List<SampledMember> members, int unused) implements Outcome {
     }
 
     /** The texts are as received, null when the server sent none. */
@@ -68,7 +69,13 @@ final class JoiningDecoder {
         List<Map<?, ?>> values = new ArrayList<>();
         maps(e.result().get("ResultContent")).forEach(c -> values.addAll(maps(c.get("OverallResultValues"))));
         return new Result(e.time(), definition.members().stream()
-                .map(m -> member(m, config.members().get(m.name()), meta, entities, values, e.time())).toList());
+                .map(m -> member(m, config.members().get(m.name()), meta, entities, values, e.time())).toList(),
+                (int) values.stream().filter(v -> config.members().values().stream()
+                        .noneMatch(s -> s instanceof JoiningConfig.Measured x && isOf(v, x))).count());
+    }
+
+    private static boolean isOf(Map<?, ?> value, JoiningConfig.Measured x) {
+        return is(value.get("PhysicalQuantity"), x.quantity()) && is(value.get("ValueTag"), x.tag());
     }
 
     private static SampledMember member(Member m, JoiningConfig.Source source, Map<?, ?> meta, List<Map<?, ?>> entities,
@@ -86,8 +93,7 @@ final class JoiningDecoder {
             v = hits.isEmpty() ? null : hits.get(0).get("EntityId");
         } else {
             JoiningConfig.Measured x = (JoiningConfig.Measured) source;
-            List<Map<?, ?>> hits = values.stream().filter(y -> is(y.get("PhysicalQuantity"), x.quantity())
-                    && is(y.get("ValueTag"), x.tag())).toList();
+            List<Map<?, ?>> hits = values.stream().filter(y -> isOf(y, x)).toList();
             if (hits.size() > 1) {
                 return missing(m, type, SampledMember.AMBIGUOUS, time);
             }

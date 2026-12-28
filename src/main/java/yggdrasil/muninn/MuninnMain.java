@@ -38,6 +38,7 @@ import org.eclipse.tahu.message.model.MetricDataType;
  *   host    &lt;mqttUrl&gt; state &lt;hostId&gt; &lt;online&gt; &lt;timestamp&gt;
  *   host    &lt;mqttUrl&gt; rebirth &lt;group&gt; &lt;edge&gt;
  *   survey-joining &lt;opcEndpoint&gt; &lt;seconds&gt; &lt;reportFile&gt;
+ *   check-store &lt;storeDir&gt;      exit 0: every record of the stopped process is confirmed, 1: not
  * </pre>
  */
 public final class MuninnMain {
@@ -74,6 +75,7 @@ public final class MuninnMain {
                 case "observe" -> observe(args);
                 case "host" -> host(args);
                 case "survey-joining" -> surveyJoining(args);
+                case "check-store" -> checkStore(args);
                 default -> {
                     usage();
                     System.exit(2);
@@ -517,6 +519,20 @@ public final class MuninnMain {
         JoiningSurvey.run(args[1], Long.parseLong(args[2]), Path.of(args[3]));
     }
 
+    /** Before a definition changes: records of the old one are not sent any more (Q-wire W16). */
+    private static void checkStore(String[] args) throws Exception {
+        if (args.length != 2) {
+            usage();
+            System.exit(2);
+        }
+        SampleStore.Check c = SampleStore.check(Path.of(args[1]));
+        c.unconfirmed().forEach((stream, r) -> System.out.println("[MUNINN] not confirmed: " + stream + ": " + r));
+        System.out.println("[MUNINN] store " + args[1] + ": " + c.records() + " records, "
+                + (c.unconfirmed().isEmpty() ? "all confirmed" : "some not confirmed") + ", " + c.unreadable()
+                + " unreadable places");
+        System.exit(c.clean() ? 0 : 1);
+    }
+
     private static void usage() {
         System.err.println("Usage:");
         System.err.println("  feed <registryDir> <ref> <version> <opcEndpoint> <nsUri> "
@@ -531,5 +547,6 @@ public final class MuninnMain {
         System.err.println("  host <mqttUrl> state <hostId> <online> <timestamp>");
         System.err.println("  host <mqttUrl> rebirth <group> <edge>");
         System.err.println("  survey-joining <opcEndpoint> <seconds> <reportFile>");
+        System.err.println("  check-store <storeDir>");
     }
 }

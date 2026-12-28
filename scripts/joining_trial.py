@@ -31,16 +31,20 @@ SIM, WIRE = 40452, 40451        # the simulator names port 40451 in its endpoint
 DEVICE = "synthetic-site:line2:station1:joining1"
 EDGE = "joining-edge"
 PUBLISH_RESPONSE = struct.pack("<BBH", 1, 0, 829)
+EVENT_BYTES = 1_000             # a response with a result is larger, a keep-alive smaller
+SERVICES = {527: "Browse", 631: "Read", 787: "CreateSubscription", 826: "Publish"}
+FORBIDDEN = {664: "HistoryRead", 673: "Write", 700: "HistoryUpdate", 712: "Call"}
 SINGLE = "SimulateSingleResult,u2,bfalse"
 A = t.A
 
 
 class Wire(t.Relay):
-    """The relay between Muninn and the simulator. Mode `mute` drops every PublishResponse and renumbers the rest, so the
+    """The relay between Muninn and the simulator. It counts the services Muninn asks for. Mode `lose` drops the next
+    PublishResponse that carries an event, once. Mode `mute` drops every PublishResponse and renumbers the rest, so the
     server still answers reads while its subscription says nothing."""
 
     def __init__(self):
-        self.muted = 0
+        self.muted, self.asked = 0, Counter()
         super().__init__(WIRE)
 
     def _accept(self) -> None:
@@ -57,8 +61,32 @@ class Wire(t.Relay):
                 continue
             with self.lock:
                 self.pairs.append((client, server))
-            threading.Thread(target=self._pump, args=(client, server), daemon=True).start()
+            threading.Thread(target=self._requests, args=(client, server), daemon=True).start()
             threading.Thread(target=self._frames, args=(server, client), daemon=True).start()
+
+    def _requests(self, a, b) -> None:
+        """Client to server, unchanged; the type id of each request is counted."""
+        buffer, more = b"", set()
+        try:
+            while data := a.recv(65536):
+                buffer += data
+                while len(buffer) >= 8 and len(buffer) >= (n := struct.unpack_from("<I", buffer, 4)[0]):
+                    chunk, buffer = buffer[:n], buffer[n:]
+                    if chunk[:3] == b"MSG":
+                        request = struct.unpack_from("<I", chunk, 20)[0]
+                        if request not in more:
+                            encoding, namespace, service = struct.unpack_from("<BBH", chunk, 24)
+                            self.asked[service if (encoding, namespace) == (1, 0) else chunk[24:28]] += 1
+                        (more.discard if chunk[3:4] == b"F" else more.add)(request)
+                if self.mode != "silent":
+                    b.sendall(data)
+        except OSError:
+            pass
+        for s in (a, b):
+            try:
+                s.close()
+            except OSError:
+                pass
 
     def _frames(self, a, b) -> None:
         """Server to client, one OPC UA chunk at a time (security policy None: nothing is signed)."""
@@ -71,7 +99,10 @@ class Wire(t.Relay):
                     if chunk[:3] == b"MSG":
                         sequence, request = struct.unpack_from("<II", chunk, 16)
                         first = chunk[24:28] == PUBLISH_RESPONSE
-                        if request in dropping or first and self.mode == "mute":
+                        lose = first and self.mode == "lose" and n > EVENT_BYTES
+                        if lose:
+                            self.mode = "up"
+                        if request in dropping or lose or first and self.mode == "mute":
                             (dropping.discard if chunk[3:4] == b"F" else dropping.add)(request)
                             dropped += 1
                             self.muted += 1
@@ -303,6 +334,49 @@ def main() -> int:
             wire.up()
             wire.cut()                  # the renumbered connection has done its work
 
+        def one_lost() -> str:
+            since, lost, muted = len(driver.events()), len(intake("lost")), wire.muted
+            asked = wire.asked[832]
+            wire.mode = "lose"
+            driver.do(*[SINGLE] * 3)
+            t.wait("a dropped notification", lambda: wire.muted > muted, 10)
+            time.sleep(3)
+            new = intake("lost")[lost:]
+            detail = account(since, bool(new)) + f"; Republish asked {wire.asked[832] - asked} times; lost {new}"
+            wire.cut()                  # the renumbered connection has done its work
+            time.sleep(8)               # what the cut itself may lose must not count in the next case
+            return detail
+
+        def check_store() -> str:
+            f = A.work / "intake.json"
+            before = f.read_text()
+            check = lambda: subprocess.run(t.java(A.muninn, "check-store", str(m.dir)), capture_output=True, text=True)  # noqa: E731
+            m.job.kill()
+            f.write_text(json.dumps(json.loads(before) | {"idleMs": 600_000}))
+            births, opened = t.live(m), len(intake("opened"))
+            m.start()
+            t.settle(m, births + 1)
+            t.wait("opened", lambda: len(intake("opened")) > opened)
+            driver.do(SINGLE)
+            assert (r := check()).returncode == 2, f"in use: {r.returncode} {r.stdout} {r.stderr}"
+            time.sleep(17)              # a missed confirmation comes again after 10 s, numbers are saved every 5 s
+            m.job.kill()
+            assert (r := check()).returncode == 0, f"all confirmed: {r.returncode} {r.stdout} {r.stderr}"
+            m.relay.down()
+            driver_since, subscribed = len(driver.events()), m.job.text().count("joining: subscribed")
+            m.start()
+            t.wait("a subscription", lambda: m.job.text().count("joining: subscribed") > subscribed, 30)
+            driver.do(SINGLE)
+            time.sleep(1)
+            m.job.kill()
+            assert (r := check()).returncode == 1 and "not confirmed" in r.stdout, f"{r.returncode} {r.stdout} {r.stderr}"
+            m.relay.up()
+            f.write_text(before)
+            births = t.live(m)
+            m.start()
+            t.settle(m, births + 1)
+            return account(driver_since, False) + "; exit 2 in use, 0 all confirmed, 1 with a result not sent"
+
         def killed() -> str:
             since = len(driver.events())
             m.relay.down()
@@ -333,7 +407,8 @@ def main() -> int:
         for name, run in [("KINDS", kinds), ("BROKER", broker_gone), ("SHORT-CUT", short_cut),
                           ("EXPIRED", lambda: broken_subscription(long_cut, {"subscription-lost", "subscription-silent"})),
                           ("SILENT", lambda: broken_subscription(mute, {"subscription-silent", "notification-lost"})),
-                          ("KILLED", killed),
+                          ("ONE-LOST", one_lost),
+                          ("KILLED", killed), ("CHECK", check_store),
                           ("RESTART", lambda: broken_subscription(restart, {"subscription-lost"})),
                           ("OVERFLOW", overflow)]:
             if only and name not in only:
@@ -344,6 +419,11 @@ def main() -> int:
                 detail, verdict = f"{type(e).__name__}: {e}", "FAIL"
                 failed += 1
             t.log(f"{verdict} {name}: {detail}")
+        asked = {FORBIDDEN.get(k) or SERVICES.get(k) or k: n for k, n in wire.asked.items()}
+        t.log(f"services Muninn asked for: {asked}")
+        if any(wire.asked[k] for k in FORBIDDEN) or not all(wire.asked[k] for k in SERVICES):
+            t.log("FAIL a forbidden service was asked for, or the count does not work")
+            failed += 1
         dead = t.Kafka.read("ot.dead-letter")
         t.log(f"dead letters {Counter(x.get('reason') for x in dead)}; records {Counter(x['kind'] for x in entries())}")
         failed += any("joining" in str(x.get("reason")) for x in dead)

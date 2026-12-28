@@ -162,6 +162,31 @@ class SampleStoreTest {
     }
 
     @Test
+    void theCheckNamesWhatIsNotConfirmedAndChangesNothing() throws Exception {
+        assertThrows(SampleStore.Refused.class, () -> SampleStore.check(dir));
+        try (SampleStore s = open()) {
+            for (int i = 0; i < 4; i++) {
+                s.append(record(S, i, i), i);
+            }
+            s.confirm(S, List.of(new long[] {0, 1}));
+            s.saveConfirmed();
+            assertThrows(SampleStore.Refused.class, () -> SampleStore.check(dir));
+        }
+        byte[] meta = Files.readAllBytes(dir.resolve("meta.json"));
+        SampleStore.Check c = SampleStore.check(dir);
+        assertFalse(c.clean());
+        assertEquals("{" + S + "=2-3}", c.unconfirmed().toString());
+        assertArrayEquals(meta, Files.readAllBytes(dir.resolve("meta.json")));
+        try (SampleStore s = open()) {
+            s.confirm(S, List.of(new long[] {2, 3}));
+            s.saveConfirmed();
+        }
+        assertTrue(SampleStore.check(dir).clean());
+        Files.write(segments().get(0), new byte[] {1, 2, 3}, StandardOpenOption.APPEND);
+        assertFalse(SampleStore.check(dir).clean(), "an incomplete place may have held a record");
+    }
+
+    @Test
     void bdSeqWrapsAfter255() throws Exception {
         try (SampleStore s = open()) {
             for (int i = 0; i < 256; i++) {
