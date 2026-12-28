@@ -53,6 +53,8 @@ class ReconnectSessionTest {
         boolean up = true;
         /** Takes DDATA without an error and delivers none: a link that is dead but not yet noticed. */
         boolean swallow;
+        /** How many DDATA {@link #swallow} took. */
+        int swallowed;
         /** The next publish of a DDATA fails. */
         boolean failPublish;
         /** STATE retained on the broker, or null. */
@@ -105,6 +107,7 @@ class ReconnectSessionTest {
                         throw new IOException("timed out");
                     }
                     if (swallow) {
+                        swallowed += type.equals("DDATA") ? 1 : 0;
                         return;
                     }
                     SparkplugBPayload p = decode(payload);
@@ -460,14 +463,19 @@ class ReconnectSessionTest {
         Running a = new Running(true, 5_000, 0, 50);
         await("live data", () -> broker.max(a.stream()) >= 3);
         broker.set(() -> broker.swallow = true);
-        Thread.sleep(150);
+        await("a lost end", () -> {
+            synchronized (broker) {
+                return broker.swallowed >= 10;
+            }
+        });
         a.session.requestStop();
         a.thread.join(10_000);
+        long last = a.session.cycles() - 1;
         broker.set(() -> broker.swallow = false);
         long wills = broker.wills.get(broker.wills.size() - 1);
         Running b = new Running(true, 5_000, 0, 50);
         await("new live data", () -> broker.max(b.stream()) >= 3);
-        await("the old end", () -> broker.max(a.stream()) >= 12);
+        await("the old end", () -> broker.max(a.stream()) == last);
         awaitNoHole(a);
         awaitNoHole(b);
         assertNotEquals(a.stream(), b.stream());

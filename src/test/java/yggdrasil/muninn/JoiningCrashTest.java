@@ -13,10 +13,13 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
@@ -34,7 +37,10 @@ class JoiningCrashTest {
     /** A session in a process of its own. It writes each DDATA to a file and halts at the given point of a record. */
     static final class Child {
 
-        /** args: directory, received | stored | published | none, which record (1 is `opened`), result ids */
+        /**
+         * args: directory, received | stored | published | none, which record (1 is `opened`), result ids. With none it
+         * stops after it sent that many different records. A process that never gets there stops after 20 s.
+         */
         public static void main(String[] a) throws Exception {
             Path dir = Path.of(a[0]);
             int at = Integer.parseInt(a[2]);
@@ -72,6 +78,8 @@ class JoiningCrashTest {
                     return real.birth(t);
                 }
             };
+            CountDownLatch done = new CountDownLatch(1);
+            Set<Object> records = new HashSet<>();
             ReconnectSessionTest.Broker broker = new ReconnectSessionTest.Broker();
             ReconnectSession.LinkFactory links = (events, confirmations) -> {
                 ReconnectSession.Link l = broker.open(events, confirmations);
@@ -95,6 +103,11 @@ class JoiningCrashTest {
                             Files.writeString(dir.resolve("wire"), Base64.getEncoder().encodeToString(payload) + "\n",
                                     StandardOpenOption.CREATE, StandardOpenOption.APPEND);
                             halt(a[1].equals("published") && ++sent == at);
+                            Map<String, QWireEventCasesTest.P> p = QWireEventCasesTest.decode(payload).get(0).props();
+                            records.add(List.of(p.get("sample_stream").value(), p.get("sample_seq").value()));
+                            if (a[1].equals("none") && records.size() == at) {
+                                done.countDown();
+                            }
                         }
                     }
 
@@ -115,7 +128,8 @@ class JoiningCrashTest {
                         new ReconnectSession.Options(10, 0, "host", 60_000, 100, 300, 20, 80, 60_000, 200));
                 Thread stop = new Thread(() -> {
                     try {
-                        Thread.sleep(1_000);
+                        done.await(20, TimeUnit.SECONDS);
+                        Thread.sleep(200);   // long enough to see a message that should not come
                     } catch (InterruptedException e) {
                         // stop at once
                     }
@@ -176,21 +190,21 @@ class JoiningCrashTest {
     @Test
     void aResultThatWasNotStoredIsGoneAndTheNextStreamStartsWithOpened() throws Exception {
         process(9, "received", "3", "R1", "R2");
-        process(0, "none", "0", "R3");
+        process(0, "none", "4", "R3");
         assertEquals(List.of(List.of("opened", "R1"), List.of("opened", "R3")), sorted(wire(new int[1])));
     }
 
     @Test
     void aStoredResultIsSentByTheNextProcess() throws Exception {
         process(9, "stored", "3", "R1", "R2");
-        process(0, "none", "0", "R3");
+        process(0, "none", "5", "R3");
         assertEquals(List.of(List.of("opened", "R1", "R2"), List.of("opened", "R3")), sorted(wire(new int[1])));
     }
 
     @Test
     void aPublishedResultKeepsItsNumberWhenItIsSentAgain() throws Exception {
         process(9, "published", "3", "R1", "R2");
-        process(0, "none", "0", "R3");
+        process(0, "none", "5", "R3");
         int[] messages = new int[1];
         assertEquals(List.of(List.of("opened", "R1", "R2"), List.of("opened", "R3")), sorted(wire(messages)));
         assertTrue(messages[0] >= 8, messages[0] + " messages: the three of the first process were not sent again");
@@ -200,7 +214,7 @@ class JoiningCrashTest {
     void endingTwiceBeforeOpenedLeavesNothingBehind() throws Exception {
         process(9, "received", "1", "R1");
         process(9, "received", "1", "R2");
-        process(0, "none", "0", "R3");
+        process(0, "none", "2", "R3");
         assertEquals(List.of(List.of("opened", "R3")), wire(new int[1]));
     }
 
