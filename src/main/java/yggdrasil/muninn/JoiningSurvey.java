@@ -22,7 +22,6 @@ import org.eclipse.milo.opcua.sdk.client.OpcUaClient;
 import org.eclipse.milo.opcua.sdk.client.subscriptions.EventFilterBuilder;
 import org.eclipse.milo.opcua.sdk.client.subscriptions.OpcUaMonitoredItem;
 import org.eclipse.milo.opcua.sdk.client.subscriptions.OpcUaSubscription;
-import org.eclipse.milo.opcua.sdk.core.types.DynamicEnumType;
 import org.eclipse.milo.opcua.sdk.core.types.DynamicStructType;
 import org.eclipse.milo.opcua.stack.core.AttributeId;
 import org.eclipse.milo.opcua.stack.core.NamespaceTable;
@@ -225,11 +224,8 @@ final class JoiningSurvey {
         if (v == null || v instanceof Boolean || v instanceof String) {
             return v;
         }
-        if (v instanceof DynamicEnumType e) {
-            return e.getValue();
-        }
         if (v instanceof UaEnumeratedType e) {
-            return e.getValue();
+            return java.math.BigInteger.valueOf(e.getValue());   // like every other whole number: the decoder takes no other type
         }
         if (v instanceof UByte || v instanceof Number) {
             return v instanceof Double || v instanceof Float ? v : new java.math.BigInteger(v.toString());
