@@ -16,15 +16,24 @@ import org.eclipse.tahu.message.model.MetricDataType;
 /**
  * One numbered read cycle of one device (Q-wire v2, W9 to W12): what is stored, sent live, and sent
  * again. {@code readAt} is Muninn's clock at the start of the read. Values are the wire types Tahu
- * takes, so the stored record and the live one encode to the same metrics.
+ * takes, so the stored record and the live one encode to the same metrics. {@code kind} is the
+ * {@code record_kind} of Q-wire event v2, null for a read cycle.
  */
 record SampleRecord(String stream, long seq, long readAt, String definitionSha256, String device,
-        List<SampledMember> members) {
+        List<SampledMember> members, String kind) {
+
+    /** A read cycle: no {@code record_kind}. */
+    SampleRecord(String stream, long seq, long readAt, String definitionSha256, String device,
+            List<SampledMember> members) {
+        this(stream, seq, readAt, definitionSha256, device, members, null);
+    }
 
     /** Largest number a consumer has to accept (W9, W22). */
     static final long MAX_SEQ = (1L << 53) - 1;
 
     private static final byte FORMAT = 1;
+    /** Format 1 with the kind at its end. A read cycle stays in format 1, which older versions can read. */
+    private static final byte FORMAT_KIND = 2;
 
     /**
      * The member with its value as Tahu takes it: Milo hands UInt32 over as {@code UInteger} and
@@ -44,7 +53,7 @@ record SampleRecord(String stream, long seq, long readAt, String definitionSha25
     byte[] toBytes() throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream o = new DataOutputStream(bytes);
-        o.writeByte(FORMAT);
+        o.writeByte(kind == null ? FORMAT : FORMAT_KIND);
         text(o, stream);
         o.writeLong(seq);
         o.writeLong(readAt);
@@ -60,13 +69,16 @@ record SampleRecord(String stream, long seq, long readAt, String definitionSha25
             number(o, m.serverTimestamp());
             text(o, m.missingReason());
         }
+        if (kind != null) {
+            text(o, kind);
+        }
         return bytes.toByteArray();
     }
 
     static SampleRecord fromBytes(byte[] b) throws IOException {
         DataInputStream i = new DataInputStream(new ByteArrayInputStream(b));
         byte format = i.readByte();
-        if (format != FORMAT) {
+        if (format != FORMAT && format != FORMAT_KIND) {
             throw new IOException("record format " + format);
         }
         String stream = text(i);
@@ -85,7 +97,8 @@ record SampleRecord(String stream, long seq, long readAt, String definitionSha25
             }
             members.add(new SampledMember(name, type, value(i), number(i), number(i), number(i), text(i)));
         }
-        return new SampleRecord(stream, seq, readAt, sha, device, List.copyOf(members));
+        return new SampleRecord(stream, seq, readAt, sha, device, List.copyOf(members),
+                format == FORMAT_KIND ? text(i) : null);
     }
 
     private static void text(DataOutputStream o, String s) throws IOException {

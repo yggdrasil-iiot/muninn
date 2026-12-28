@@ -1,6 +1,6 @@
 [![CI](https://github.com/yggdrasil-iiot/muninn/actions/workflows/ci.yml/badge.svg)](https://github.com/yggdrasil-iiot/muninn/actions/workflows/ci.yml)
 
-Muninn — Yggdrasil IIoT 거버넌스 포트폴리오의 노스바운드(northbound) **피더(feeder)**: *거버넌스를 거친* 설비 정의를 받아 발행할 바이트가 거버넌스를 통과한 바이트와 같음을 증명하고, 실시간 OPC-UA 인스턴스 데이터를 Sparkplug B / MQTT UNS로 스트리밍한다. 나머지 구성요소와는 공개된 데이터/와이어 계약만으로 연동되는 별도 앱이며, **공유 코드는 전혀 없다**(자체 값 타입, 자체 SHA-256/manifest).
+Muninn — Yggdrasil IIoT 거버넌스 포트폴리오의 노스바운드(northbound) **피더(feeder)**: *거버넌스를 거친* 설비 정의를 받아 발행할 바이트가 거버넌스를 통과한 바이트와 같음을 증명하고, 주기마다 읽은 OPC-UA 인스턴스 데이터를 Sparkplug B / MQTT UNS로 스트리밍한다. 나머지 구성요소와는 공개된 데이터/와이어 계약만으로 연동되는 별도 앱이며, **공유 코드는 전혀 없다**(자체 값 타입, 자체 SHA-256/manifest).
 
 ## 거버넌스 축에서의 역할
 
@@ -98,6 +98,16 @@ NBIRTH의 `seq`는 0이며, `bdSeq`, 단발 실행과 바이트 단위로 같은
 - `--confirm`: 저장 확인 구성요소(`confirm/`)의 확인을 받아 저장되지 않은 샘플을 다시 보낸다.
 - `--keepalive`, `--detect-margin`, `--replay-batch`, `--confirm-retry`: 값을 바꾼다.
 
+### 체결 결과 (--joining-results)
+
+시험용이다. 실제 체결 장비로 확인하지 않았다. 기본은 꺼져 있다. 계약은 초안인 `docs/contracts/q-wire-event-v2.md`다.
+
+- `feed ... --session <ms> --reconnect --store <dir> --confirm --joining-results <구성 파일>`로 켠다. `--reconnect`, `--store`, `--confirm`이 빠지면 종료 코드 2로 끝난다. `<nsUri>`와 `<instanceNodeIdent>` 자리에는 `-`를 쓴다.
+- 설비 멤버를 주기마다 읽지 않는다. 그래서 설비 수집과 다른 프로세스, 다른 에지 ID, 다른 저장 폴더로 실행한다.
+- 결과를 디스크에 저장한 뒤 발행한다. 저장하지 못하면 그 뒤의 기록도 보내지 않는다. 쓸 수 없는 결과는 `rejected`로, 유실 신호는 `lost`로 남긴다.
+- 묶음 결과 안에만 든 체결은 남지 않는다. 서버가 신호 없이 버린 결과도 드러나지 않는다.
+- 수신 구성 파일의 예는 `docs/examples/joining-intake.json`에 있다. `scripts/joining_trial.py`는 공개 시뮬레이터로 하는 장애 시험이다.
+
 ## 샘플 품질과 타임스탬프
 
 Muninn은 모든 인스턴스 멤버에서 값만 꺼내지 않고 OPC UA DataValue 전체를 보존한다. DBIRTH, NDATA, DDATA로 발행하는 모든 샘플 메트릭에는 요청한 소스·서버 타임스탬프와 함께 명시된 OPC UA 품질 메타데이터가 포함된다.
@@ -142,6 +152,8 @@ Muninn은 모든 인스턴스 멤버에서 값만 꺼내지 않고 OPC UA DataVa
 - **세션 수명 주기와 전달**: 단발 실행이 기본이며, `--session`으로 지속 에지 노드를 실행한다. `--reconnect`를 주지 않으면 브로커 연결이 끊긴 뒤 세션이 스스로 재연결하지 않는다. 브로커가 Will을 발행하고 프로세스는 종료 코드 2로 끝나며, 슈퍼바이저(systemd, 컨테이너 재시작 정책)가 다시 시작하면 재시작된 프로세스는 새 birth를 발행하는 새 세션이 된다. `--store`를 주지 않으면 store-and-forward도 없고, Primary Host가 오프라인인 동안에는 샘플링도 버퍼링도 하지 않는다. 매 주기 모든 데이터 메시지에는 규격에 맞는 멤버 전체가 들어간다(report-by-exception 없음).
 - **송출 검증은 범위가 아니라 구조와 타입만 확인한다** — 공학 범위(engineering range)가 아니라 멤버 이름 + `MetricDataType`으로 걸러낸다(범위는 Bifrost spec 게이트에서 다루는 설계 시점 거버넌스 영역이다).
 - **출처 검증 = 콘텐츠 해시 대조와 발행자 증명** — 기본으로 발행자 증명을 요구하며, `--allow-unsigned-recipe`로 허용한 미서명 발행물은 콘텐츠 해시만 대조하므로 누가 발행했는지가 아니라 발행 이후 무결성만 확인한다. 서명된 발행물은 등록된 어느 발행자가 그 바이트를 발행했는지까지 증명하며, Bifrost 정책(`<registryDir>/identity/activation-policy.json`)이 그 발행자에게 여전히 `publish` 권한을 부여하는지도 확인한다(권한을 제거하면 다음 birth가 거부된다). 다만 이 버전이 Bifrost 활성화 원장에서 활성화된 버전인지, 이전 버전으로 되돌아가는 것은 아닌지(Muninn은 명령줄에서 받은 버전을 그대로 공급한다)는 검사하지 않는다. Bifrost는 레시피(MasterSpec)만 활성화하고 Muninn이 birth하는 UDT 정의는 활성화할 수 없어, 이를 가리키는 원장 항목이 없기 때문이다. `--hierarchy` 릴리스 체인은 이제 Bifrost의 승인 증명과 head 증명을 검사하지만, 서명이 유효하고 만료되지 않은 채 이전 버전으로 되돌아간 head는 `--hierarchy-floor`를 지정해야 거부한다(Bifrost의 자체 앵커는 읽지 않는다).
+- **주기 읽기** — Muninn은 설비 멤버를 주기마다 읽는다. 구독하지 않으므로 두 읽기 사이에 바뀌었다가 돌아온 값은 남지 않는다. 한 주기의 멤버를 하나씩 읽으므로 PLC의 서로 다른 스캔에서 온 값이 한 기록에 섞일 수 있다.
+- **체결 결과** — 시험용 수신만 있다(`--joining-results`). 공개 시뮬레이터로만 시험했다. 실제 체결 장비로는 시험하지 않았다. `survey-joining <opcEndpoint> <seconds> <reportFile>`은 체결 서버가 보내는 이벤트를 세어 보고서로 쓰는 조사 명령이다. 두 기능 모두 메서드를 호출하거나 값을 쓰지 않는다. 조사 명령은 발행도 하지 않는다. 보고서에는 받은 결과의 예가 그대로 들어가므로 차체 번호 같은 식별자가 남는다.
 - 단일 브로커 / 단일 에지 / 단일 인스턴스 / localhost.
 
 ## 의존성

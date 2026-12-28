@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "allowMissingClassification": false,
+  "queueSize": 5000,
+  "lifetimeMs": 60000,
+  "silentMs": 10000,
+  "idleMs": 30000,
+  "buffer": 10000,
+  "members": {
+    "ResultId": {
+      "metadata": "ResultId"
+    },
+    "SequenceNumber": {
+      "metadata": "SequenceNumber"
+    },
+    "IsPartial": {
+      "metadata": "IsPartial"
+    },
+    "IsSimulated": {
+      "metadata": "IsSimulated"
+    },
+    "ResultEvaluation": {
+      "metadata": "ResultEvaluation"
+    },
+    "VehicleId": {
+      "entity": 20
+    },
+    "JointId": {
+      "entity": 23
+    },
+    "Torque": {
+      "quantity": 2,
+      "tag": 1,
+      "field": "MeasuredValue",
+      "unit": {
+        "namespaceUri": "http://www.opcfoundation.org/UA/units/un/cefact",
+        "unitId": 20053
+      }
+    }
+  }
+}

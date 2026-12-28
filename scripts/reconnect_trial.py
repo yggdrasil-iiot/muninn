@@ -181,7 +181,7 @@ class Muninn:
 class Kafka:
     """What the bridge wrote, read by console consumers of the broker's own image that keep running and append to files."""
 
-    topics = ("ot.messages", "ot.sessions")
+    topics = ("ot.messages", "ot.sessions", "ot.dead-letter")
     readers: list[Job] = []
     rounds = 0
 
@@ -382,6 +382,39 @@ def kafka_ready() -> bool:
                            "--bootstrap-server", f"localhost:{KAFKA}", "--list"], capture_output=True).returncode == 0
 
 
+def mqtt_open() -> bool:
+    try:
+        socket.create_connection(("127.0.0.1", MQTT), 1).close()
+        host_state(True)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def start_brokers() -> None:
+    """HiveMQ and Kafka with its topics, and the primary host online."""
+    docker("run", "-d", "--name", "reconnect-trial-mqtt", "-e", "HIVEMQ_ALLOW_ALL_CLIENTS=true", "-p",
+           f"{MQTT}:1883", HIVEMQ)
+    env = {"NODE_ID": "1", "PROCESS_ROLES": "broker,controller",
+           "CONTROLLER_QUORUM_VOTERS": "1@localhost:9093",
+           "LISTENERS": f"PLAINTEXT://:{KAFKA},CONTROLLER://:9093",
+           "ADVERTISED_LISTENERS": f"PLAINTEXT://localhost:{KAFKA}",
+           "LISTENER_SECURITY_PROTOCOL_MAP": "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT",
+           "CONTROLLER_LISTENER_NAMES": "CONTROLLER", "INTER_BROKER_LISTENER_NAME": "PLAINTEXT",
+           "AUTO_CREATE_TOPICS_ENABLE": "false", "OFFSETS_TOPIC_REPLICATION_FACTOR": "1",
+           "TRANSACTION_STATE_LOG_REPLICATION_FACTOR": "1", "TRANSACTION_STATE_LOG_MIN_ISR": "1",
+           "GROUP_INITIAL_REBALANCE_DELAY_MS": "0", "LOG_DIRS": "/tmp/kraft-combined-logs"}
+    docker("run", "-d", "--name", "reconnect-trial-kafka", "-p", f"{KAFKA}:{KAFKA}",
+           *[x for k, v in env.items() for x in ("-e", f"KAFKA_{k}={v}")], KAFKA_IMAGE)
+    wait("kafka", kafka_ready, 90)
+    for topic in ("ot.messages", "ot.sessions", "ot.dead-letter"):
+        docker("exec", "reconnect-trial-kafka", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server",
+               f"localhost:{KAFKA}", "--create", "--topic", topic, "--partitions", "3", "--config",
+               "message.timestamp.type=LogAppendTime")
+
+    wait("hivemq", mqtt_open, 60)
+
+
 class VorWatch(threading.Thread):
     """Vor's own cache on the live broker: the source time of a current value must never go back."""
 
@@ -434,35 +467,9 @@ def main() -> int:
         log(f"{verdict} {name}: {detail}")
 
     try:
-        docker("run", "-d", "--name", "reconnect-trial-mqtt", "-e", "HIVEMQ_ALLOW_ALL_CLIENTS=true", "-p",
-               f"{MQTT}:1883", HIVEMQ)
-        env = {"NODE_ID": "1", "PROCESS_ROLES": "broker,controller",
-               "CONTROLLER_QUORUM_VOTERS": "1@localhost:9093",
-               "LISTENERS": f"PLAINTEXT://:{KAFKA},CONTROLLER://:9093",
-               "ADVERTISED_LISTENERS": f"PLAINTEXT://localhost:{KAFKA}",
-               "LISTENER_SECURITY_PROTOCOL_MAP": "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT",
-               "CONTROLLER_LISTENER_NAMES": "CONTROLLER", "INTER_BROKER_LISTENER_NAME": "PLAINTEXT",
-               "AUTO_CREATE_TOPICS_ENABLE": "false", "OFFSETS_TOPIC_REPLICATION_FACTOR": "1",
-               "TRANSACTION_STATE_LOG_REPLICATION_FACTOR": "1", "TRANSACTION_STATE_LOG_MIN_ISR": "1",
-               "GROUP_INITIAL_REBALANCE_DELAY_MS": "0", "LOG_DIRS": "/tmp/kraft-combined-logs"}
-        docker("run", "-d", "--name", "reconnect-trial-kafka", "-p", f"{KAFKA}:{KAFKA}",
-               *[x for k, v in env.items() for x in ("-e", f"KAFKA_{k}={v}")], KAFKA_IMAGE)
         jobs.append(Job("sim", *java(A.sim)))
         wait("the sim", lambda: "OPC-UA sim listening" in jobs[0].text())
-        wait("kafka", kafka_ready, 90)
-        for topic in ("ot.messages", "ot.sessions", "ot.dead-letter"):
-            docker("exec", "reconnect-trial-kafka", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server",
-                   f"localhost:{KAFKA}", "--create", "--topic", topic, "--partitions", "3", "--config",
-                   "message.timestamp.type=LogAppendTime")
-
-        def mqtt_open() -> bool:
-            try:
-                socket.create_connection(("127.0.0.1", MQTT), 1).close()
-                host_state(True)
-                return True
-            except (OSError, subprocess.SubprocessError):
-                return False
-        wait("hivemq", mqtt_open, 60)
+        start_brokers()
         Kafka.follow()
         stack = Stack()
         jobs.append(Job("confirm", *java(A.confirm, "--kafka", f"localhost:{KAFKA}", "--mqtt",
