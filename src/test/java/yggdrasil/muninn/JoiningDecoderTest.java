@@ -16,11 +16,27 @@ import static yggdrasil.muninn.JoiningFixtures.result;
 import static yggdrasil.muninn.JoiningFixtures.value;
 
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 
+import org.eclipse.milo.opcua.sdk.core.typetree.DataType;
+import org.eclipse.milo.opcua.sdk.core.types.DynamicEnumType;
+import org.eclipse.milo.opcua.sdk.core.types.DynamicStructType;
+import org.eclipse.milo.opcua.stack.core.encoding.DefaultEncodingContext;
+import org.eclipse.milo.opcua.stack.core.types.builtin.LocalizedText;
+import org.eclipse.milo.opcua.stack.core.types.builtin.NodeId;
+import org.eclipse.milo.opcua.stack.core.types.builtin.QualifiedName;
+import org.eclipse.milo.opcua.stack.core.types.enumerated.ApplicationType;
+import org.eclipse.milo.opcua.stack.core.types.enumerated.StructureType;
+import org.eclipse.milo.opcua.stack.core.types.structured.DataTypeDefinition;
+import org.eclipse.milo.opcua.stack.core.types.structured.EnumDefinition;
+import org.eclipse.milo.opcua.stack.core.types.structured.EnumField;
+import org.eclipse.milo.opcua.stack.core.types.structured.StructureDefinition;
+import org.eclipse.milo.opcua.stack.core.types.structured.StructureField;
 import org.junit.jupiter.api.Test;
 
 class JoiningDecoderTest {
@@ -46,6 +62,39 @@ class JoiningDecoderTest {
         assertEquals(1, member(result("R1"), "ResultEvaluation").value());
         assertEquals("VIN1", member(result("R1"), "VehicleId").value());
         assertEquals(12.5, member(result("R1"), "Torque").value());
+    }
+
+    /** The evaluation is an enumeration in the standard: from the client library's value to the member. */
+    @Test
+    void anEnumerationReachesItsMember() throws Exception {
+        DataType evaluation = type("ResultEvaluationEnum", new EnumDefinition(new EnumField[] {
+                new EnumField(1L, LocalizedText.english("OK"), LocalizedText.NULL_VALUE, "OK"),
+                new EnumField(2L, LocalizedText.english("NotOK"), LocalizedText.NULL_VALUE, "NotOK")}));
+        DataType metadata = type("ResultMetaDataType", new StructureDefinition(NodeId.NULL_VALUE, NodeId.NULL_VALUE,
+                StructureType.Structure, new StructureField[] {new StructureField("ResultEvaluation",
+                        LocalizedText.NULL_VALUE, evaluation.getNodeId(), -1, null, null, false)}));
+        for (int sent : new int[] {1, 2}) {
+            for (Object value : new Object[] {new DynamicEnumType(evaluation, sent), ApplicationType.from(sent)}) {
+                Object plain = JoiningSurvey.plain(new DynamicStructType(metadata,
+                        new LinkedHashMap<>(Map.of("ResultEvaluation", value))), DefaultEncodingContext.INSTANCE);
+                Map<String, Object> r = result("R1");
+                meta(r).put("ResultEvaluation", ((Map<?, ?>) plain).get("ResultEvaluation"));
+                SampledMember m = member(r, "ResultEvaluation");
+                assertNull(m.missingReason(), value.getClass().getSimpleName());
+                assertEquals(sent, m.value());
+            }
+        }
+    }
+
+    /** A data type as the client library reads it from a server, with only what these values need. */
+    private static DataType type(String name, DataTypeDefinition definition) {
+        return (DataType) Proxy.newProxyInstance(DataType.class.getClassLoader(), new Class<?>[] {DataType.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getBrowseName" -> new QualifiedName(1, name);
+                    case "getNodeId" -> new NodeId(1, name);
+                    case "getDataTypeDefinition" -> definition;
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
     }
 
     @Test
