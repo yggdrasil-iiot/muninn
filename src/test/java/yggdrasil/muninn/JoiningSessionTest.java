@@ -1,7 +1,9 @@
 package yggdrasil.muninn;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static yggdrasil.muninn.JoiningFixtures.DEFINITION;
 import static yggdrasil.muninn.JoiningFixtures.UDT;
@@ -43,8 +45,12 @@ class JoiningSessionTest {
         final AtomicReference<Object> end = new AtomicReference<>();
 
         Running(String options, int capacity, long storeLimit) throws Exception {
+            this(options, capacity, storeLimit, DEFINITION);
+        }
+
+        Running(String options, int capacity, long storeLimit, byte[] definition) throws Exception {
             queue = new JoiningQueue(capacity);
-            EdgeSession.Birth birth = new EdgeSession.Birth(DEFINITION, UDT, "d");
+            EdgeSession.Birth birth = new EdgeSession.Birth(definition, DefinitionJson.fromBytes(definition), "d");
             SampleStore store = SampleStore.open(dir, "g", "e", "d", storeLimit, 1_000_000_000L);
             session = new ReconnectSession(broker, () -> birth, new JoiningRecords(config(options), queue), "g", "e",
                     birth, store, new ReconnectSession.Options(10, 0, "host", 60_000, 100, 300, 20, 80, 60_000, 200));
@@ -233,6 +239,53 @@ class JoiningSessionTest {
         running.arrives(result("R9"));
         awaitRecords(5);
         assertEquals(List.of("opened", "result R1", "result R2", "lost store-failed", "result R9"), sent());
+    }
+
+    @Test
+    void whatRetentionDroppedIsAHoleInTheNumbers() throws Exception {
+        running = new Running("", 1_000, SampleStore.MIN_BYTES).start();
+        running.opened();
+        running.arrives(result("R1"));
+        awaitRecords(2);
+        broker.drop();
+        for (int i = 2; i < 300; i++) {
+            running.arrives(result("R" + i));
+        }
+        await("stored", () -> running.queue.size() == 0);
+        broker.set(() -> broker.up = true);
+        await("the last one", () -> broker.numbers(running.session.stream()).contains(299L));
+        List<Long> got = new ArrayList<>(records(running.session.stream()).keySet());
+        long first = got.get(2);
+        assertEquals(List.of(0L, 1L), got.subList(0, 2));
+        assertTrue(first > 2, "nothing was dropped");
+        assertEquals(java.util.stream.LongStream.range(first, 300).boxed().toList(), got.subList(2, got.size()));
+    }
+
+    @Test
+    void recordsOfAnOldDefinitionStayUnconfirmedAndUnsent() throws Exception {
+        broker.up = false;
+        running = new Running("", 100, 10_000_000).start();
+        running.opened();
+        running.arrives(result("R1"));
+        await("stored", () -> running.queue.size() == 0);
+        String old = running.session.stream();
+        assertThrows(SampleStore.Refused.class, () -> SampleStore.check(dir));   // still in use
+        running.stop();
+        SampleStore.Check left = SampleStore.check(dir);
+        assertEquals(List.of(old), List.copyOf(left.unconfirmed().keySet()));
+        assertEquals(2, left.records());
+
+        broker.up = true;
+        byte[] next = new String(DEFINITION, UTF_8).replace("\"version\":\"1.0.0\"", "\"version\":\"1.0.1\"").getBytes(UTF_8);
+        running = new Running("", 100, 10_000_000, next).start();
+        running.opened();
+        await("the new stream", () -> !broker.numbers(running.session.stream()).isEmpty());
+        Thread.sleep(300);
+        assertTrue(broker.numbers(old).isEmpty(), "sent under another definition");
+        running.stop();
+
+        running = new Running("", 100, 10_000_000).start();   // back to the old definition: now they go out
+        await("the old stream", () -> broker.numbers(old).size() == 2);
     }
 
     // --- the queue and the stored form ---

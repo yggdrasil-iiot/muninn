@@ -40,6 +40,7 @@ final class JoiningRecords implements ReconnectSession.EventSource {
     /** What {@link #next} gave out last: an item of the queue, or null for an idle entry. */
     private JoiningQueue.Item given;
     private long quietSince = Long.MIN_VALUE;
+    private int unused;
 
     JoiningRecords(JoiningConfig config, JoiningQueue queue) {
         this.config = config;
@@ -73,6 +74,11 @@ final class JoiningRecords implements ReconnectSession.EventSource {
         }
         JoiningDecoder.Outcome o = decoder.decode(((JoiningQueue.Arrival) given).read().get(), definition);
         if (o instanceof JoiningDecoder.Result r) {
+            if (r.unused() != unused) {   // one line per change, not one per result
+                unused = r.unused();
+                System.out.println("[MUNINN] joining: measured values per result that the definition does not take: "
+                        + unused);
+            }
             return new ReconnectSession.Content(RESULT_KIND, r.members());
         }
         JoiningDecoder.Rejected x = (JoiningDecoder.Rejected) o;

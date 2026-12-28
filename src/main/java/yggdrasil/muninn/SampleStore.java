@@ -121,7 +121,10 @@ final class SampleStore implements AutoCloseable {
     private long fromSeq;
     private long fromOrdinal = -1;
     private boolean confirmedChanged;
+    /** Places in the segments that could not be read back. */
+    private int unreadable;
 
+    /** @param owner null to look at the store of any owner without writing to it */
     private SampleStore(Path dir, long maxBytes, long maxAgeMs, FileChannel lockFile, FileLock lock,
             ObjectNode owner) {
         this.dir = dir;
@@ -139,6 +142,39 @@ final class SampleStore implements AutoCloseable {
             throw new Refused("the store needs at least " + MIN_BYTES + " bytes and an age above 0");
         }
         Files.createDirectories(dir.resolve("segments"));
+        ObjectNode owner = MAPPER.createObjectNode().put("group", group).put("edge", edge).put("device", device);
+        return open(dir, maxBytes, maxAgeMs, owner);
+    }
+
+    /**
+     * What a stopped process left behind.
+     *
+     * @param unconfirmed numbers per stream that no confirmation covers
+     * @param unreadable  damaged or incomplete places, which may have held records
+     */
+    record Check(int records, Map<String, NumberRanges> unconfirmed, int unreadable) {
+        boolean clean() {
+            return unconfirmed.isEmpty() && unreadable == 0;
+        }
+    }
+
+    /** Reads the store of a stopped process and changes nothing in it. */
+    static Check check(Path dir) throws IOException {
+        if (!Files.isDirectory(dir.resolve("segments")) || !Files.exists(dir.resolve("lock"))) {
+            throw new Refused("no store in " + dir);
+        }
+        try (SampleStore s = open(dir, Long.MAX_VALUE, Long.MAX_VALUE, null)) {
+            Map<String, NumberRanges> open = new LinkedHashMap<>();
+            for (Entry e : s.entries) {
+                if (!e.confirmed) {
+                    open.computeIfAbsent(e.stream, x -> new NumberRanges()).add(e.seq, e.seq);
+                }
+            }
+            return new Check(s.entries.size(), open, s.unreadable);
+        }
+    }
+
+    private static SampleStore open(Path dir, long maxBytes, long maxAgeMs, ObjectNode owner) throws IOException {
         FileChannel lockFile = FileChannel.open(dir.resolve("lock"), StandardOpenOption.CREATE,
                 StandardOpenOption.WRITE);
         FileLock lock;
@@ -151,7 +187,6 @@ final class SampleStore implements AutoCloseable {
             lockFile.close();
             throw new Refused("the store " + dir + " is in use by another process");
         }
-        ObjectNode owner = MAPPER.createObjectNode().put("group", group).put("edge", edge).put("device", device);
         SampleStore s = new SampleStore(dir, maxBytes, maxAgeMs, lockFile, lock, owner);
         try {
             s.load();
@@ -180,7 +215,7 @@ final class SampleStore implements AutoCloseable {
             if (m == null || m.path("version").asInt() != 1) {
                 throw new Refused(meta + " is not a version 1 store");
             }
-            if (!owner.equals(m.get("owner"))) {
+            if (owner != null && !owner.equals(m.get("owner"))) {
                 throw new Refused("the store " + dir + " belongs to " + m.get("owner") + ", not " + owner);
             }
             JsonNode sum = ((ObjectNode) m).remove("crc32");
@@ -217,6 +252,9 @@ final class SampleStore implements AutoCloseable {
                 e.confirmed = r != null && r.contains(e.seq);
             }
         }
+        if (owner == null) {
+            return;
+        }
         try {
             writeMeta();
         } catch (IOException e) {
@@ -249,6 +287,7 @@ final class SampleStore implements AutoCloseable {
         totalBytes += s.bytes;
         if (b.limit() < MAGIC.length || !java.util.Arrays.equals(MAGIC, 0, MAGIC.length, b.array(), 0, MAGIC.length)) {
             log("segment " + name + " has no header; none of it is readable");
+            unreadable++;
             return;
         }
         b.position(MAGIC.length);
@@ -258,6 +297,7 @@ final class SampleStore implements AutoCloseable {
             if (length <= 0 || length > MAX_RECORD || length > b.remaining() - 4) {
                 log("segment " + name + ": dropped an incomplete record at byte " + at + " and the "
                         + (b.limit() - at) + " bytes from there");
+                unreadable++;
                 return;
             }
             int crc = b.getInt();
@@ -265,6 +305,7 @@ final class SampleStore implements AutoCloseable {
             b.get(record);
             if (crc(record) != crc) {
                 log("segment " + name + ": skipped a damaged record at byte " + at);
+                unreadable++;
                 continue;
             }
             index(SampleRecord.fromBytes(record), Long.MIN_VALUE, s, at + FRAME, length);

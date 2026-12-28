@@ -49,6 +49,12 @@ class JoiningDecoderTest {
     }
 
     @Test
+    void measuredValuesNoMemberTakesAreCounted() throws Exception {
+        JoiningDecoder.Result x = assertInstanceOf(JoiningDecoder.Result.class, decode(event(result("R1"))));
+        assertEquals(2, x.unused(), "the angle and the torque of another tag");
+    }
+
+    @Test
     void nothingIsGuessed() throws Exception {
         Map<String, Object> r = result("R1");
         r.put("ResultContent", null);
