@@ -4,7 +4,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -17,7 +16,7 @@ import java.util.Set;
  * docs, activation authorization). Muninn implements the published format itself and imports no Bifrost
  * code.
  *
- * <p>Fail-closed like Bifrost's loader: an absent file grants nothing; a file that does not parse, a
+ * <p>Fail-closed: an absent file is unreadable (SB8); an empty rule list grants nothing; a file that does not parse, a
  * {@code default} other than {@code "deny"}, a rule without id, principal or a known action, and a
  * principal holding both {@code approve} and {@code break_glass_approve} over overlapping resources are
  * refused.
@@ -41,14 +40,11 @@ final class ActivationPolicy {
         this.rules = rules;
     }
 
-    static ActivationPolicy load(Path registryDir) throws ProvenanceException {
-        Path f = registryDir.resolve("identity").resolve(FILE);
-        if (!Files.isRegularFile(f)) {
-            return new ActivationPolicy(List.of());
-        }
+    static ActivationPolicy load(RegistryReads reads, Path registryDir) throws ProvenanceException {
+        byte[] file = reads.identity(registryDir, FILE);
         JsonNode root;
         try {
-            root = MAPPER.readTree(Files.readAllBytes(f));
+            root = MAPPER.readTree(file);
         } catch (IOException e) {
             throw new ProvenanceException("policy refused: " + FILE + " does not parse", e);
         }

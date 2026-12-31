@@ -82,6 +82,9 @@ public final class MuninnMain {
                     System.exit(2);
                 }
             }
+        } catch (ProvenanceException e) {
+            System.err.println("[MUNINN] refuse: " + e.getMessage());
+            System.exit(1);
         } catch (Exception e) {
             System.err.println("[MUNINN] error: " + e.getMessage());
             System.exit(2);
@@ -111,6 +114,7 @@ public final class MuninnMain {
         int maxCycles = 0;
         String primaryHost = null;
         ReconnectFlags reconnect = new ReconnectFlags();
+        long unreadableMs = 0;
         Path joining = null;
         Path sessionStore = null;
         boolean birthNumber = false;
@@ -133,6 +137,8 @@ public final class MuninnMain {
                 primaryHost = args[++i];
             } else if ("--session-store".equals(args[i]) && i + 1 < args.length) {
                 sessionStore = Path.of(args[++i]);
+            } else if ("--registry-outage-limit".equals(args[i]) && i + 1 < args.length) {
+                unreadableMs = ReconnectFlags.duration(args[i], args[++i]);
             } else if ("--birth-number".equals(args[i])) {
                 birthNumber = true;
             } else if ("--joining-results".equals(args[i]) && i + 1 < args.length) {
@@ -177,45 +183,53 @@ public final class MuninnMain {
 
         // 1. Provenance gate — refuse BEFORE any MQTT/OPC connect (CF-P2). A verified document that is not a
         //    UDT definition is refused here too.
-        VerifiedDefinition v = null;
-        try {
-            v = ProvenanceVerifier.verify(Path.of(registryDir), ref, version, requireRecipe);
-        } catch (ProvenanceException e) {
-            System.err.println("[MUNINN] refuse: " + e.getMessage());
-            System.exit(1);
-        }
-        System.out.println(v.publisher() == null
-                ? "[MUNINN] " + ref + "@" + version + " is unsigned: content hash checked, publisher not verified"
-                : "[MUNINN] " + ref + "@" + version + " attested by " + v.publisher());
-
-        // 1b. Optional ISA-95 location — resolved and verified before any connect, like provenance.
+        //    One verifier for the whole process: what it saw here counts for every later verification (SB8).
         if (floor != null && hierarchy == null) {
             System.err.println("--hierarchy-floor needs --hierarchy");
             usage();
             System.exit(2);
         }
-        String device = null;
-        if (hierarchy != null) {
-            try {
-                HierarchyLocator.Location loc = HierarchyLocator.locate(Path.of(hierarchy[0]), hierarchy[1],
-                        hierarchy[2], requireHierarchy, floor, Instant.now());
-                device = loc.device();
-                System.out.println(describe(hierarchy[1], loc));
-            } catch (ProvenanceException e) {
-                System.err.println("[MUNINN] refuse: " + e.getMessage());
-                System.exit(1);
-            }
+        RegistryVerifier verifier = new RegistryVerifier(Path.of(registryDir), ref, version, hierarchy, floor,
+                requireRecipe, requireHierarchy);
+        if (birthNumber) {
+            verifier.unusable = d -> d.members().isEmpty()
+                    ? "the definition has no members, so no data could carry a birth number" : null;
+        }
+        EdgeSession.Birth first = null;
+        ProvenanceException refusal = null;
+        try {
+            first = verifier.verify();
+        } catch (ProvenanceException e) {
+            refusal = e;
+        }
+        VerifiedDefinition v = verifier.recipe();
+        if (v != null) {
+            System.out.println(v.publisher() == null
+                    ? "[MUNINN] " + ref + "@" + version + " is unsigned: content hash checked, publisher not verified"
+                    : "[MUNINN] " + ref + "@" + version + " attested by " + v.publisher());
+        }
+        if (refusal != null) {
+            System.err.println("[MUNINN] refuse: " + refusal.getMessage());
+            System.exit(1);
         }
 
-        if (sessionPeriod <= 0 && (maxCycles != 0 || primaryHost != null || sessionStore != null || birthNumber)) {
-            System.err.println("--max-cycles, --primary-host, --session-store and --birth-number need --session");
+        // 1b. Optional ISA-95 location — resolved and verified before any connect, like provenance.
+        String device = first.device();
+        if (hierarchy != null) {
+            System.out.println(describe(hierarchy[1], verifier.location()));
+        }
+
+        if (sessionPeriod <= 0 && (maxCycles != 0 || primaryHost != null || sessionStore != null || birthNumber
+                || unreadableMs != 0)) {
+            System.err.println("--max-cycles, --primary-host, --session-store, --birth-number and "
+                    + "--registry-outage-limit need --session");
             usage();
             System.exit(2);
         }
         if (sessionPeriod > 0) {
-            System.exit(session(registryDir, ref, version, hierarchy, floor, opcEndpoint, nsUri, instanceNodeIdent,
-                    mqttUrl, group, edge, injectBogus, sessionPeriod, maxCycles, primaryHost, requireRecipe,
-                    requireHierarchy, reconnect, joining, new Numbers(sessionStore, birthNumber)));
+            System.exit(session(verifier, first, opcEndpoint, nsUri, instanceNodeIdent, mqttUrl, group, edge,
+                    injectBogus, sessionPeriod, maxCycles, primaryHost, reconnect, joining,
+                    new Numbers(sessionStore, birthNumber), RegistryWatch.Options.of(unreadableMs)));
         }
 
         // 2. Re-parse the governed contract from the verified bytes.
@@ -289,19 +303,16 @@ public final class MuninnMain {
     }
 
     /**
-     * {@code feed --session}: the inputs already verified once (refusal before any connect); the
-     * session verifies them again at every (re)birth. Ctrl-C or a stop signal ends it with NDEATH.
+     * {@code feed --session}: the inputs already verified once (refusal before any connect); the same
+     * verifier goes on while the session runs. Ctrl-C or a stop signal ends it with NDEATH.
      */
-    private static int session(String registryDir, String ref, String version, String[] hierarchy, Path floor,
-            String opcEndpoint, String nsUri, String instanceNodeIdent, String mqttUrl, String group,
-            String edge, String injectBogus, long periodMs, int maxCycles, String primaryHost,
-            boolean requireRecipe, boolean requireHierarchy, ReconnectFlags reconnect, Path joining, Numbers stored)
-            throws Exception {
-        EdgeSession.Verifier verifier = birthVerifier(Path.of(registryDir), ref, version, hierarchy, floor,
-                requireRecipe, requireHierarchy);
+    private static int session(RegistryVerifier verifier, EdgeSession.Birth first, String opcEndpoint, String nsUri,
+            String instanceNodeIdent, String mqttUrl, String group, String edge, String injectBogus, long periodMs,
+            int maxCycles, String primaryHost, ReconnectFlags reconnect, Path joining, Numbers stored,
+            RegistryWatch.Options watch) throws Exception {
         if (joining != null) {
-            return joining(verifier, opcEndpoint, mqttUrl, group, edge, periodMs, primaryHost, reconnect, joining,
-                    stored);
+            return joining(verifier, first, opcEndpoint, mqttUrl, group, edge, periodMs, primaryHost, reconnect, joining,
+                    stored, watch);
         }
         OpcUaClient c = OpcUaClient.create(opcEndpoint);
         c.connect();
@@ -313,8 +324,8 @@ public final class MuninnMain {
 
         if (reconnect.on) {
             try {
-                return reconnecting(verifier, sampler, null, mqttUrl, group, edge, periodMs, maxCycles, primaryHost,
-                        reconnect, stored);
+                return reconnecting(verifier, first, sampler, null, mqttUrl, group, edge, periodMs, maxCycles, primaryHost,
+                        reconnect, stored, watch);
             } finally {
                 c.disconnect();
             }
@@ -322,7 +333,8 @@ public final class MuninnMain {
 
         BlockingQueue<EdgeSession.Event> events = new LinkedBlockingQueue<>();
         SessionNumbers numbers = stored.open(group, edge, null, null);
-        EdgeSession session = new EdgeSession(new PahoTransport(mqttUrl, edge, events), verifier, sampler,
+        RegistryWatch registry = new RegistryWatch(verifier, first, watch);
+        EdgeSession session = new EdgeSession(new PahoTransport(mqttUrl, edge, events), registry, sampler,
                 group, edge, primaryHost, numbers);
         CountDownLatch done = new CountDownLatch(1);
         Thread hook = shutdownStop(events, done);
@@ -350,20 +362,24 @@ public final class MuninnMain {
      * {@code feed --joining-results}: joining results instead of samples (Q-wire event v2, a draft). For tests: no real
      * joining controller has been checked. The process is an edge node of its own and sends no samples.
      */
-    private static int joining(EdgeSession.Verifier verifier, String opcEndpoint, String mqttUrl, String group,
-            String edge, long periodMs, String primaryHost, ReconnectFlags reconnect, Path file, Numbers stored)
-            throws Exception {
+    private static int joining(RegistryVerifier verifier, EdgeSession.Birth first, String opcEndpoint, String mqttUrl,
+            String group, String edge, long periodMs, String primaryHost, ReconnectFlags reconnect, Path file, Numbers stored,
+            RegistryWatch.Options watch) throws Exception {
         JoiningConfig config;
         try {
             config = JoiningConfig.parse(Files.readAllBytes(file));
         } catch (java.io.IOException e) {
             throw new IllegalArgumentException("intake configuration " + file + ": " + e.getMessage(), e);
         }
-        String wrong = config.mismatch(verifier.verify().definition());
+        String wrong = config.mismatch(first.definition());
         if (wrong != null) {
             throw new IllegalArgumentException("intake configuration " + file + " does not fit the governed definition: "
                     + wrong);
         }
+        verifier.unusable = d -> {
+            String m = config.mismatch(d);
+            return m == null ? null : "the intake configuration does not fit the governed definition: " + m;
+        };
         System.out.println("[MUNINN] joining results: test use only, not checked with a real joining controller; "
                 + "intake configuration " + config.sha256());
         JoiningQueue queue = new JoiningQueue(config.buffer());
@@ -374,19 +390,19 @@ public final class MuninnMain {
                         .setKeepAliveTimeout(Unsigned.uint(2_000)).setKeepAliveFailuresAllowed(Unsigned.uint(1)));
         c.connect();
         try (JoiningIntake intake = new JoiningIntake(c, config, queue)) {
-            return reconnecting(verifier, null, new JoiningRecords(config, queue), mqttUrl, group, edge, periodMs, 0,
-                    primaryHost, reconnect, stored);
+            return reconnecting(verifier, first, null, new JoiningRecords(config, queue), mqttUrl, group, edge, periodMs, 0,
+                    primaryHost, reconnect, stored, watch);
         } finally {
             c.disconnect();
         }
     }
 
     /** {@code feed --session --reconnect}: the session outlives its connections. */
-    private static int reconnecting(EdgeSession.Verifier verifier, EdgeSession.Sampler sampler,
+    private static int reconnecting(EdgeSession.Verifier verifier, EdgeSession.Birth first, EdgeSession.Sampler sampler,
             ReconnectSession.EventSource source, String mqttUrl,
             String group, String edge, long periodMs, int maxCycles, String primaryHost, ReconnectFlags f,
-            Numbers stored) throws Exception {
-        EdgeSession.Birth first = verifier.verify();
+            Numbers stored, RegistryWatch.Options watch) throws Exception {
+        RegistryWatch registry = new RegistryWatch(verifier, first, watch);
         CountDownLatch done = new CountDownLatch(1);
         Thread hook = null;
         int code;
@@ -398,8 +414,8 @@ public final class MuninnMain {
             ReconnectSession.Options options = ReconnectSession.Options.of(periodMs, maxCycles, primaryHost,
                     f.marginMs(), f.replayBatch, f.confirm ? f.confirmRetryMs : 0);
             ReconnectSession session = source == null
-                    ? new ReconnectSession(links, verifier, sampler, group, edge, first, store, numbers, options)
-                    : new ReconnectSession(links, verifier, source, group, edge, first, store, numbers, options);
+                    ? new ReconnectSession(links, registry, sampler, group, edge, store, numbers, options)
+                    : new ReconnectSession(links, registry, source, group, edge, store, numbers, options);
             hook = shutdownStop(session::requestStop, done);
             Runtime.getRuntime().addShutdownHook(hook);
             System.out.println("[MUNINN] session up: period " + periodMs + " ms, reconnecting, sample stream "
@@ -416,25 +432,6 @@ public final class MuninnMain {
             // The hook asked for this stop; the JVM is exiting anyway.
         }
         return code;
-    }
-
-    /**
-     * The session's check at every (re)birth: the definition first, then the hierarchy. A refused definition
-     * (bad provenance, or not a UDT) stops here, before the hierarchy is read or its floor file written.
-     */
-    static EdgeSession.Verifier birthVerifier(Path registryDir, String ref, String version, String[] hierarchy,
-            Path floor, boolean requireRecipe, boolean requireHierarchy) {
-        return () -> {
-            VerifiedDefinition v = ProvenanceVerifier.verify(registryDir, ref, version, requireRecipe);
-            String device = hierarchy == null ? null
-                    : HierarchyLocator.locate(Path.of(hierarchy[0]), hierarchy[1], hierarchy[2], requireHierarchy,
-                            floor, Instant.now()).device();
-            try {
-                return new EdgeSession.Birth(v.bytes(), DefinitionJson.fromBytes(v.bytes()), device);
-            } catch (Exception e) {
-                throw new ProvenanceException("governed definition does not parse", e);
-            }
-        };
     }
 
     /**
@@ -563,7 +560,7 @@ public final class MuninnMain {
                 + "[--hierarchy <mappingsDir> <stream> <equipmentInstanceId>] "
                 + "[--hierarchy-floor <file>] "
                 + "[--session <periodMs> [--max-cycles N] [--primary-host <hostId>] "
-                + "[--session-store <dir>] [--birth-number] " + ReconnectFlags.USAGE + " [--joining-results <intakeConfig>]] [--require-attestation] "
+                + "[--session-store <dir>] [--birth-number] [--registry-outage-limit <duration>] " + ReconnectFlags.USAGE + " [--joining-results <intakeConfig>]] [--require-attestation] "
                 + "[--allow-unsigned-recipe] [--allow-unsigned-hierarchy]");
         System.err.println("  observe <mqttUrl> <group> <birthOutFile> <ndataOutFile> "
                 + "[--expect-ndata N] [--timeout-ms M] [--ndata-values <file>]");

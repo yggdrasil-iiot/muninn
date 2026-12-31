@@ -4,17 +4,23 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * Resolves an equipment instance to its ISA-95 location path from the equipment hierarchy
@@ -44,6 +50,7 @@ public final class HierarchyLocator {
     static final String SCHEMA_VERSION = "2.23.0";
     static final int MAX_DEPTH = 64;
 
+    private static final Pattern SHA256 = Pattern.compile("[0-9a-f]{64}");
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private HierarchyLocator() {
@@ -53,17 +60,57 @@ public final class HierarchyLocator {
      * A resolved location. {@code approvalId} is null when the approval is unsigned, {@code head} when the
      * head is unsigned.
      */
-    public record Location(String device, String approvalId, MappingAttestation.Head head) {
+    public record Location(String device, String approvalId, MappingAttestation.Head head, Proof proof) {
+    }
+
+    /** What a location was verified from; an envelope is null when that attestation was absent. */
+    record Proof(byte[] headBytes, JsonNode head, JsonNode release, byte[] approval, byte[] headAttestation) {
+    }
+
+    /** Which attestations one process has verified, whatever else was wrong at the time: none is dispensable later. */
+    static final class Signed {
+        private boolean approval;
+        private boolean head;
     }
 
     /** Location of {@code equipmentInstanceId} in the hierarchy published on {@code stream}. */
     public static Location locate(Path mappingsDir, String stream, String equipmentInstanceId,
             boolean requireAttestation, Path floorFile, Instant now) throws ProvenanceException {
+        HeadFloor floor = floorFile == null ? null : new HeadFloor(floorFile, stream);
+        Location loc = locate(new RegistryReads(), mappingsDir, stream, equipmentInstanceId, requireAttestation, floor,
+                null, new Signed(), () -> now);
+        if (floor != null) {
+            floor.commit(() -> holds(loc, null, now));
+        }
+        return loc;
+    }
+
+    /**
+     * The same, but the floor is only compared: the caller commits it once it accepts the location.
+     *
+     * <p>That the head attestation does not hold at {@code now} is said only when nothing else is wrong.
+     *
+     * @param last what this process verified last, or null
+     * @param signed what it has seen signed, and is not accepted unsigned any more
+     */
+    static Location locate(RegistryReads reads, Path mappingsDir, String stream, String equipmentInstanceId,
+            boolean requireAttestation, HeadFloor floor, Location last, Signed signed, Supplier<Instant> now)
+            throws ProvenanceException {
         segment(stream);
         byte[] headBytes = read(mappingsDir.resolve("heads").resolve(stream + ".json"));
         JsonNode head = json(headBytes, "head " + stream);
         String id = segment(text(head, "id"));
         String version = segment(text(head, "version"));
+        if (!SHA256.matcher(text(head, "sha256")).matches()) {
+            throw new ProvenanceException("malformed sha256 in head " + stream);
+        }
+        byte[] envelope = RegistryReads.optional(mappingsDir.resolve("head-attestations").resolve(stream + ".dsse.json"));
+        // Before anything of the new release is judged: until it is attested, it is no candidate.
+        if (envelope != null && last != null && Arrays.equals(envelope, last.proof().headAttestation())
+                && !Arrays.equals(headBytes, last.proof().headBytes()) && unfinished(mappingsDir, stream, headBytes)) {
+            throw new RegistryUnreadableException("the publication of " + id + "@" + version + " on " + stream
+                    + " did not finish: its head has no attestation yet; run Bifrost's 'mapping recover'");
+        }
         Path releaseDir = mappingsDir.resolve("releases").resolve(id).resolve(version);
 
         byte[] releaseBytes = read(releaseDir.resolve("release.json"));
@@ -95,30 +142,113 @@ public final class HierarchyLocator {
             throw new ProvenanceException("not an equipment-hierarchy " + SCHEMA_VERSION + " document");
         }
         String device = path(hierarchy, equipmentInstanceId);
-
-        Path registryDir = mappingsDir.toAbsolutePath().normalize().getParent();
-        if (registryDir == null) {
-            throw new ProvenanceException("mappings directory " + mappingsDir + " has no registry root");
+        if (last != null && !last.device().equals(device)) {
+            throw new ProvenanceException("the hierarchy moved this instance from device " + last.device() + " to "
+                    + device);
         }
+
+        Path registryDir = registryDir(mappingsDir);
         String approvalId = segment(text(release.path("approval").path("payload"), "approvalId"));
         Path approvalFile = mappingsDir.resolve("attestations").resolve(approvalId + ".dsse.json");
+        byte[] approval = RegistryReads.optional(approvalFile);
         String approved = null;
-        if (Files.isRegularFile(approvalFile)) {
-            approved = MappingAttestation.approval(registryDir, release, read(approvalFile));
-        } else if (requireAttestation) {
-            throw new ProvenanceException("release " + id + "@" + version + " has no approval attestation");
+        if (approval != null) {
+            approved = MappingAttestation.approval(reads, registryDir, release, approval);
+            signed.approval = true;
+        } else if (requireAttestation || signed.approval) {
+            throw new RegistryUnreadableException("release " + id + "@" + version + " has no approval attestation");
         }
-        Path headFile = mappingsDir.resolve("head-attestations").resolve(stream + ".dsse.json");
         MappingAttestation.Head attested = null;
-        if (Files.isRegularFile(headFile)) {
-            attested = MappingAttestation.head(registryDir, stream, headBytes, head, release, read(headFile), now);
+        if (envelope != null) {
+            attested = MappingAttestation.head(reads, registryDir, stream, headBytes, head, release, envelope);
+            signed.head = true;
         } else if (requireAttestation) {
-            throw new ProvenanceException("head of " + stream + " is unsigned (no head attestation)");
+            throw new RegistryUnreadableException("head of " + stream + " is unsigned (no head attestation)");
         }
-        if (floorFile != null) {
-            HeadFloor.check(floorFile, stream, attested, headBytes);
+        if (envelope == null && signed.head) {
+            throw new RegistryUnreadableException("head of " + stream + " has lost its attestation");
         }
-        return new Location(device, approved, attested);
+        if (floor != null) {
+            floor.check(attested, headBytes);
+        }
+        Location loc = new Location(device, approved, attested,
+                new Proof(headBytes, head, release, approval, envelope));
+        holds(loc, last, now.get());   // the time after all the reading, which may have been slow
+        return loc;
+    }
+
+    /** Whether the head attestation of {@code loc}, if it has one, holds at {@code now}. */
+    static void holds(Location loc, Location last, Instant now) throws ProvenanceException {
+        if (loc.head() == null) {
+            return;
+        }
+        try {
+            MappingAttestation.holds(loc.head(), now);
+        } catch (HeadProofExpiredException e) {
+            if (e.early && (last == null
+                    || !Arrays.equals(loc.proof().headAttestation(), last.proof().headAttestation()))) {
+                throw new ProvenanceException(e.getMessage(), e);   // a new proof is wrong, not this clock
+            }
+            throw e;
+        }
+    }
+
+    private static Path registryDir(Path mappingsDir) throws ProvenanceException {
+        Path d = mappingsDir.toAbsolutePath().normalize().getParent();
+        if (d == null) {
+            throw new ProvenanceException("mappings directory " + mappingsDir + " has no registry root");
+        }
+        return d;
+    }
+
+    /**
+     * Whether Bifrost's publication journal names exactly this head: the file is, byte for byte, what Bifrost writes
+     * for it, which is also what the attestation to come covers. A journal that does not parse names none.
+     */
+    private static boolean unfinished(Path mappingsDir, String stream, byte[] headBytes) throws ProvenanceException {
+        List<Path> journals;
+        try (Stream<Path> files = Files.list(mappingsDir.resolve("transactions"))) {
+            journals = files.filter(f -> f.getFileName().toString().endsWith(".json")).toList();
+        } catch (NoSuchFileException e) {
+            return false;
+        } catch (IOException | UncheckedIOException e) {
+            throw new RegistryUnreadableException("failed to read the publication journal: " + e, e);
+        }
+        for (Path f : journals) {
+            try {
+                JsonNode j = RegistryReads.STRICT.readTree(RegistryReads.required(f));
+                if ("mapping-publication-intent".equals(j.path("kind").textValue())
+                        && stream.equals(j.path("streamId").textValue())
+                        && Arrays.equals(headBytes, MAPPER.writeValueAsBytes(MAPPER.createObjectNode()
+                                .put("id", j.path("id").textValue()).put("sha256", j.path("sha256").textValue())
+                                .put("version", j.path("releaseVersion").textValue())))) {
+                    return true;
+                }
+            } catch (RegistryUnreadableException e) {
+                throw e;
+            } catch (IOException | ProvenanceException e) {   // no JSON, or no regular file
+                continue;
+            }
+        }
+        return false;
+    }
+
+    /** What the present keys and policy can be asked about a verified location. */
+    static List<EdgeSession.Question> questions(Path mappingsDir, String stream, Location loc) {
+        Proof p = loc.proof();
+        List<EdgeSession.Question> asked = new ArrayList<>();
+        if (p.approval() != null) {
+            asked.add(new EdgeSession.Question("approval signatures", Sha256.hex(p.approval()),
+                    reads -> MappingAttestation.approval(reads, registryDir(mappingsDir), p.release(), p.approval())));
+        }
+        if (p.headAttestation() != null) {
+            String id = Sha256.hex(p.headAttestation());
+            asked.add(new EdgeSession.Question("head grants", id, reads -> MappingAttestation.granted(reads,
+                    registryDir(mappingsDir), stream, loc.head().publishedBy(), loc.head().approvedBy())));
+            asked.add(new EdgeSession.Question("head signatures", id, reads -> MappingAttestation.headSigned(reads,
+                    registryDir(mappingsDir), stream, p.headBytes(), p.head(), p.release(), p.headAttestation())));
+        }
+        return asked;
     }
 
     /** Root-to-node IDs joined by {@code ':'}; refuses unknown nodes, broken parents, cycles, bad IDs. */
@@ -185,14 +315,7 @@ public final class HierarchyLocator {
     }
 
     private static byte[] read(Path file) throws ProvenanceException {
-        if (!Files.isRegularFile(file)) {
-            throw new ProvenanceException("missing " + file);
-        }
-        try {
-            return Files.readAllBytes(file);
-        } catch (IOException e) {
-            throw new ProvenanceException("failed to read " + file, e);
-        }
+        return RegistryReads.required(file);
     }
 
     private static JsonNode json(byte[] bytes, String what) throws ProvenanceException {

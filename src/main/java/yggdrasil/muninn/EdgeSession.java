@@ -2,6 +2,7 @@ package yggdrasil.muninn;
 
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.tahu.message.SparkplugBPayloadEncoder;
@@ -18,10 +19,10 @@ import org.eclipse.tahu.message.model.SparkplugBPayload;
  *       NBIRTH repeats that {@code bdSeq}; the next CONNECT increments it, 255 wraps to 0;</li>
  *   <li>NBIRTH is {@code seq} 0; every later message is one more, 255 wraps to 0; NDEATH has none;</li>
  *   <li>NCMD {@code Node Control/Rebirth = true} stops data and sends a complete birth sequence with
- *       the same {@code bdSeq} — here only after the registry (and hierarchy) verify again; a
- *       definition that no longer verifies ends the session with NDEATH and exit 1;</li>
+ *       the same {@code bdSeq}, from the inputs verified last ({@link RegistryWatch}); inputs that no
+ *       longer verify end the session with NDEATH and exit 1;</li>
  *   <li>with a Primary Host Application, birth waits for its STATE {@code online=true}; an
- *       {@code online=false} at least as new as the last online makes the node publish NDEATH,
+ *       {@code online=false} that counts ({@link HostTimes}) makes the node publish NDEATH,
  *       disconnect, and connect again with the next {@code bdSeq};</li>
  *   <li>an intentional stop publishes NDEATH before disconnecting; a lost connection ends the
  *       session (the broker publishes the Will) without reconnecting.</li>
@@ -42,14 +43,37 @@ public final class EdgeSession {
         void disconnect() throws Exception;
     }
 
-    /** One verification of the governed inputs: definition bytes, parsed contract, device or null. */
-    public record Birth(byte[] definitionBytes, UdtDefinition definition, String device) {
+    /**
+     * One verification of the governed inputs.
+     *
+     * @param device    or null
+     * @param head      or null when it is not signed
+     * @param questions what the keys and the policy can be asked about these inputs later
+     */
+    record Birth(byte[] definitionBytes, UdtDefinition definition, String device, MappingAttestation.Head head,
+            List<Question> questions) {
+        Birth(byte[] definitionBytes, UdtDefinition definition, String device) {
+            this(definitionBytes, definition, device, null, List.of());
+        }
     }
 
     /** Re-reads and re-verifies the registry (and the hierarchy, when given). */
     @FunctionalInterface
-    public interface Verifier {
+    interface Verifier {
         Birth verify() throws ProvenanceException;
+    }
+
+    /**
+     * Reads either the keys or the policy, so that one of them that cannot be read hides nothing of the other.
+     *
+     * @param name the same for the same question about another attestation
+     * @param id   which attestation it is about
+     */
+    record Question(String name, String id, Ask ask) {
+    }
+
+    interface Ask {
+        void of(RegistryReads reads) throws ProvenanceException;
     }
 
     /** Samples the live instance; egress validation is applied by the session. */
@@ -78,8 +102,12 @@ public final class EdgeSession {
     public record ConnectionLost(String cause) implements Event {
     }
 
+    /** The {@link RegistryWatch} may have something new. */
+    record RegistryNews() implements Event {
+    }
+
     private final Transport transport;
-    private final Verifier verifier;
+    private final RegistryWatch registry;
     private final Sampler sampler;
     private final String group;
     private final String edge;
@@ -93,14 +121,17 @@ public final class EdgeSession {
     private long seq;
     private Birth birth;
     private boolean born;
-    private long lastOnline = Long.MIN_VALUE;
+    private final HostTimes host = new HostTimes();
+    /** The birth of this connection may begin once the registry was asked. */
+    private boolean birthDue;
+    private BlockingQueue<Event> events = new LinkedBlockingQueue<>();
     private int dataCycles;
 
-    EdgeSession(Transport transport, Verifier verifier, Sampler sampler, String group, String edge,
+    EdgeSession(Transport transport, RegistryWatch registry, Sampler sampler, String group, String edge,
             String primaryHost, SessionNumbers numbers) {
         this.numbers = numbers;
         this.transport = transport;
-        this.verifier = verifier;
+        this.registry = registry;
         this.sampler = sampler;
         this.group = group;
         this.edge = edge;
@@ -133,27 +164,34 @@ public final class EdgeSession {
     /**
      * Runs until {@code maxCycles} data messages were sent ({@code 0} = until a {@link Stop}),
      * returning the exit code: {@code 0} after an intentional stop, {@code 1} when the governed
-     * inputs no longer verify at a (re)birth. A lost broker connection throws.
+     * inputs no longer verify. A lost broker connection throws.
      */
     public int run(BlockingQueue<Event> events, long periodMs, int maxCycles) throws Exception {
-        connect();
-        if (primaryHost == null && !birth()) {
-            return 1;
-        }
-        long next = System.currentTimeMillis() + periodMs;
-        while (true) {
-            Event e = events.poll(Math.max(0, next - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
-            if (e == null) {
-                next += periodMs;
-                if (born) {
-                    data();
-                    if (maxCycles > 0 && dataCycles >= maxCycles) {
-                        stop();
-                        return 0;
+        this.events = events;
+        try (registry) {
+            registry.start(() -> events.add(new RegistryNews()));
+            connect();
+            long next = System.currentTimeMillis() + periodMs;
+            while (true) {
+                Event e = events.poll(Math.max(0, next - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
+                if (e == null) {
+                    next += periodMs;
+                    if (born) {
+                        data();
+                        if (maxCycles > 0 && dataCycles >= maxCycles) {
+                            stop();
+                            return 0;
+                        }
                     }
+                    continue;
                 }
-            } else if (!handle(e)) {
-                return e instanceof Stop ? 0 : 1;
+                boolean before = born;
+                if (!handle(e)) {
+                    return e instanceof Stop ? 0 : 1;
+                }
+                if (born && !before) {
+                    next = System.currentTimeMillis() + periodMs;
+                }
             }
         }
     }
@@ -164,8 +202,25 @@ public final class EdgeSession {
             stop();
             return false;
         }
+        if (e instanceof RegistryNews) {
+            String why = registry.ended();
+            if (why != null) {
+                System.err.println("[MUNINN] refuse: " + why);
+                try {
+                    stop();
+                } catch (Exception x) {   // the broker has the Will; the refusal stays the reason
+                    System.err.println("[MUNINN] no orderly disconnect: " + x.getMessage());
+                }
+                return false;
+            }
+            birthIfReady();
+            return true;
+        }
         if (e instanceof Rebirth) {
-            return !born || birth();
+            if (born) {
+                birth();
+            }
+            return true;
         }
         if (e instanceof ConnectionLost lost) {
             // No reconnect here: a restart is a new session with a fresh birth (exit 2).
@@ -173,17 +228,13 @@ public final class EdgeSession {
             throw new IllegalStateException("broker connection lost: " + lost.cause());
         }
         HostState s = (HostState) e;
-        if (primaryHost == null) {
+        if (primaryHost == null || !host.accept(s)) {
             return true;
         }
-        if (s.online()) {
-            if (s.timestamp() >= lastOnline) {
-                lastOnline = s.timestamp();
-                if (!born) {
-                    return birth();
-                }
-            }
-        } else if (born && s.timestamp() >= lastOnline) {
+        birthDue = s.online() && !born;
+        if (birthDue) {
+            birthIfReady();
+        } else if (!s.online() && born) {
             // The host went away: NDEATH, drop the connection, start a new session and wait for it.
             stop();
             connect();
@@ -191,7 +242,16 @@ public final class EdgeSession {
         return true;
     }
 
+    private void birthIfReady() throws Exception {
+        Birth inputs = birthDue ? registry.ready() : null;
+        if (inputs != null) {
+            birth(inputs);
+        }
+    }
+
     void connect() throws Exception {
+        // Whatever else waits is about the connection before.
+        events.removeIf(e -> !(e instanceof Stop || e instanceof RegistryNews));
         bdSeq = numbers.nextBdSeq();
         clock.connected();
         try {
@@ -205,45 +265,51 @@ public final class EdgeSession {
             transport.subscribe(stateTopic(primaryHost));
         }
         born = false;
+        birthDue = primaryHost == null;
+        registry.connected();
         // Printed once the broker accepted the connection and both subscriptions, so a watcher can tell
         // "connected and waiting" apart from "still connecting".
         System.out.println("[MUNINN] broker connected");
     }
 
-    /** Complete birth sequence after re-verifying; on refusal publishes NDEATH and ends. */
-    boolean birth() throws Exception {
-        SessionNumbers.BirthNumber n;
-        try {
-            Birth b = verifier.verify();
-            n = numbers.nextBirth();
-            if (n != null && b.definition().members().isEmpty()) {
-                throw new ProvenanceException("the definition has no members, so no data could carry a birth number");
-            }
-            birth = b;
-        } catch (ProvenanceException ex) {
-            System.err.println("[MUNINN] refuse: " + ex.getMessage());
-            stop();
-            return false;
-        }
+    /** Complete birth sequence from the inputs verified last. */
+    void birth() throws Exception {
+        birth(registry.latest());
+    }
+
+    private void birth(Birth inputs) throws Exception {
+        birthDue = false;
+        birth = inputs;
+        SessionNumbers.BirthNumber n = numbers.nextBirth();
         // With numbers, read first: a DBIRTH without a metric must not leave an NBIRTH behind (SB4).
         List<SampledMember> now = n == null || birth.device() == null ? null : conformant();
+        long at = clock.next();   // may wait
+        if (registry.ended() != null) {
+            return;   // the news of it waits in the queue
+        }
         if (now != null && now.isEmpty()) {
             throw new IllegalStateException("no birth: the instance has no member of the definition");
         }
         number = n;
         seq = 0;
+        events.removeIf(Rebirth.class::isInstance);   // this birth answers every request so far (SB7)
         transport.publish(topic("NBIRTH", null),
-                encode(SparkplugCodec.buildSessionNbirth(birth.definitionBytes(), bdSeq, clock.next())), 0);
+                encode(SparkplugCodec.buildSessionNbirth(birth.definitionBytes(), bdSeq, at)), 0);
         if (birth.device() != null) {
             transport.publish(topic("DBIRTH", birth.device()),
                     encode(SparkplugCodec.buildDbirth(now == null ? conformant() : now, nextSeq())), 0);
         }
         born = true;
-        return true;
     }
 
     void data() throws Exception {
         List<SampledMember> ok = conformant();
+        if (registry.ended() != null) {
+            return;   // refused: no DATA before the NDEATH, whose turn is next (SB8)
+        }
+        if (events.contains(new Rebirth())) {
+            return;   // asked for during the read: no DATA before that birth, whose DBIRTH reads again (SB7)
+        }
         if (number != null && ok.isEmpty()) {
             dataCycles++;
             return;   // SB4: no message without a metric

@@ -124,7 +124,7 @@ class JoiningCrashTest {
             };
             EdgeSession.Birth birth = new EdgeSession.Birth(DEFINITION, UDT, "d");
             try (SampleStore store = SampleStore.open(dir.resolve("store"), "g", "e", "d", 10_000_000, 1_000_000_000L)) {
-                ReconnectSession session = new ReconnectSession(links, () -> birth, source, "g", "e", birth, store,
+                ReconnectSession session = new ReconnectSession(links, RegistryWatchTest.watch(() -> birth), source, "g", "e", store,
                         SessionNumbers.inMemory(true),
                         new ReconnectSession.Options(10, 0, "host", 60_000, 100, 300, 20, 80, 60_000, 200));
                 Thread stop = new Thread(() -> {

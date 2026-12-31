@@ -121,6 +121,7 @@ final class SampleStore implements AutoCloseable {
     private String fromStream;
     private long fromSeq;
     private long fromOrdinal = -1;
+    private boolean fromSaved = true;
     private boolean confirmedChanged;
     /** Places in the segments that could not be read back. */
     private int unreadable;
@@ -517,11 +518,17 @@ final class SampleStore implements AutoCloseable {
         return fromOrdinal;
     }
 
+    /** False while the last start that was set is not on the disk. */
+    boolean replayFromSaved() {
+        return fromSaved;
+    }
+
     /** Sets the start of the next replay; the names are used when no record is there yet. */
     void replayFrom(long ordinal, String nextStream, long nextSeq) throws IOException {
-        if (fromOrdinal == ordinal) {
+        if (fromOrdinal == ordinal && fromSaved) {
             return;
         }
+        fromSaved = false;
         List<Entry> l = from(ordinal);
         fromOrdinal = ordinal;
         fromStream = l.isEmpty() ? nextStream : l.get(0).stream;
@@ -582,6 +589,7 @@ final class SampleStore implements AutoCloseable {
         }
         Files.move(tmp, dir.resolve("meta.json"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         syncDirectory(dir);
+        fromSaved = true;
     }
 
     /** Makes a new or renamed file survive a power cut where the platform allows it; Windows does not. */

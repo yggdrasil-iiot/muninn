@@ -125,29 +125,23 @@ class NonUdtDefinitionTest {
         // The hierarchy does not exist: a check that read it first would fail with another reason.
         String[] hierarchy = {work.resolve("no-mappings").toString(), "hierarchy-line", "record-line-a"};
         Path floor = work.resolve("floor.json");
-        EdgeSession.Verifier verifier = MuninnMain.birthVerifier(registry, REF, VERSION, hierarchy, floor, true, true);
+        EdgeSession.Verifier verifier = new RegistryVerifier(registry, REF, VERSION, hierarchy, floor, true, true);
 
         String why = assertThrows(ProvenanceException.class, verifier::verify).getMessage();
         assertTrue(why.startsWith("definition refused: "), why);
 
-        EdgeSessionTest.Recording t = new EdgeSessionTest.Recording();
-        List<SampledMember> sample = List.of(new SampledMember("Rpm", MetricDataType.Double, 1.0, 0L, null, null));
-        assertEquals(1, new EdgeSession(t, verifier, () -> sample, "g", "e", null, SessionNumbers.inMemory(false))
-                .run(new LinkedBlockingQueue<>(), 1, 3));
-        for (String type : List.of("NBIRTH", "DBIRTH", "NDATA", "DDATA")) {
-            assertTrue(t.published(type).isEmpty(), type + " published for a non-UDT");
-        }
-        assertEquals(1, t.published("NDEATH").size(), "the refused birth ends the session with NDEATH only");
+        // A session needs a verification that passed, so none can start with this one.
+        assertThrows(ProvenanceException.class, () -> RegistryWatchTest.watch(verifier));
         assertFalse(Files.exists(floor), "a floor file was written for a non-UDT");
     }
 
     @Test
     void controlTheSameSessionBirthsAUdt(@TempDir Path registry) throws Exception {
         PublisherAttestationTest.signedPublication(registry, keyPair(), bytes(UDT));
-        EdgeSession.Verifier verifier = MuninnMain.birthVerifier(registry, REF, VERSION, null, null, true, true);
+        EdgeSession.Verifier verifier = new RegistryVerifier(registry, REF, VERSION, null, null, true, true);
         EdgeSessionTest.Recording t = new EdgeSessionTest.Recording();
         List<SampledMember> sample = List.of(new SampledMember("Rpm", MetricDataType.Double, 1.0, 0L, null, null));
-        assertEquals(0, new EdgeSession(t, verifier, () -> sample, "g", "e", null, SessionNumbers.inMemory(false))
+        assertEquals(0, new EdgeSession(t, RegistryWatchTest.watch(verifier), () -> sample, "g", "e", null, SessionNumbers.inMemory(false))
                 .run(new LinkedBlockingQueue<>(), 1, 2));
         assertEquals(1, t.published("NBIRTH").size());
         assertEquals(2, t.published("NDATA").size());

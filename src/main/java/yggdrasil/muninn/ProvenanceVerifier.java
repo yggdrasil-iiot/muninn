@@ -4,7 +4,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 
 /**
@@ -33,27 +32,28 @@ public final class ProvenanceVerifier {
 
     public static VerifiedDefinition verify(Path registryDir, String ref, String version,
             boolean requireAttestation) throws ProvenanceException {
+        return verify(new RegistryReads(), registryDir, ref, version, requireAttestation);
+    }
+
+    static VerifiedDefinition verify(RegistryReads reads, Path registryDir, String ref, String version,
+            boolean requireAttestation) throws ProvenanceException {
         Path dir = registryDir.resolve("recipe").resolve(ref).resolve(version);
         Path canonical = dir.resolve("recipe-setpoints.yaml");
         Path manifestFile = dir.resolve("manifest.json");
         Path envelopeFile = dir.resolve(PublisherAttestation.FILE);
 
-        if (!Files.isRegularFile(canonical) || !Files.isRegularFile(manifestFile)) {
-            throw new ProvenanceException("no published recipe for " + ref + "@" + version);
-        }
-
-        final byte[] bytes;
-        final byte[] manifestBytes;
-        final byte[] envelopeBytes;
+        // Read each file ONCE — these exact bytes are hashed, checked against the attestation AND returned.
+        final byte[] bytes = RegistryReads.required(canonical);
+        final byte[] manifestBytes = RegistryReads.required(manifestFile);
+        final byte[] envelopeBytes = RegistryReads.optional(envelopeFile);
         final MuninnManifest m;
         try {
-            // Read each file ONCE — these exact bytes are hashed, checked against the attestation AND returned.
-            bytes = Files.readAllBytes(canonical);
-            manifestBytes = Files.readAllBytes(manifestFile);
-            envelopeBytes = Files.isRegularFile(envelopeFile) ? Files.readAllBytes(envelopeFile) : null;
             m = MAPPER.readValue(manifestBytes, MuninnManifest.class);
         } catch (IOException e) {
-            throw new ProvenanceException("failed to read provenance pair for " + ref + "@" + version, e);
+            throw new ProvenanceException("malformed manifest.json of " + ref + "@" + version, e);
+        }
+        if (m == null) {
+            throw new ProvenanceException("malformed manifest.json of " + ref + "@" + version);
         }
 
         String computed = Sha256.hex(bytes);
@@ -65,9 +65,9 @@ public final class ProvenanceVerifier {
 
         String publisher = null;
         if (envelopeBytes != null) {
-            publisher = PublisherAttestation.verify(registryDir, ref, version, bytes, manifestBytes, m, envelopeBytes);
+            publisher = PublisherAttestation.verify(reads, registryDir, ref, version, bytes, manifestBytes, m, envelopeBytes);
         } else if (requireAttestation) {
-            throw new ProvenanceException("attestation refused: " + ref + "@" + version
+            throw new RegistryUnreadableException("attestation refused: " + ref + "@" + version
                     + " is an unsigned publication (no " + PublisherAttestation.FILE + ")");
         }
         String notUdt = notUdt(bytes, ref, version);
@@ -76,7 +76,7 @@ public final class ProvenanceVerifier {
                     + (publisher == null ? "unsigned" : "attested by " + publisher) + ") is not a UDT definition: "
                     + notUdt);
         }
-        return new VerifiedDefinition(bytes, m, publisher);
+        return new VerifiedDefinition(bytes, m, publisher, manifestBytes, envelopeBytes);
     }
 
     /**
