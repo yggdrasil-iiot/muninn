@@ -9,7 +9,7 @@
 - Rule numbers match version 1. Any number absent here has been removed. E32 to E36 are new. E35, E36 and the birth number are not implemented.
 - Owner: `muninn` (the producer).
 - Consumers: `vor`, the `forseti` bridge and engine, the `sparkplug-governance-lab` JSON bridge, `muninn-confirm`.
-- Base: `q-wire.md` (v1, W1 to W8) and `q-wire-v2.md` (W9 to W24). `q-wire-session.md` adds the birth number and the `DDEATH` (SB1 to SB23). The table "Which Q-wire rules apply" states which of those rules hold here.
+- Base: `q-wire.md` (v1, W1 to W8) and `q-wire-v2.md` (W9 to W24). `q-wire-session.md` adds the birth number and the `DDEATH` (SB1 to SB24). The table "Which Q-wire rules apply" states which of those rules hold here.
 - Design: `../design/2026-12-25-joining-result-events.md`.
 - Change rule: this file may change while it is a draft. Once accepted, any change to a field or rule requires a new version.
 
@@ -182,7 +182,7 @@ These rules work on the set of records a consumer holds, ordered by number. The 
 | W22 | Applies, extended by E30 to E32. |
 | W23 | Applies. Neither message is evidence. |
 | W24 | Replaced by E19. |
-| SB1 to SB9 and SB13 to SB23 | Apply. |
+| SB1 to SB9 and SB13 to SB24 | Apply. |
 | SB10 | Changed by E35. |
 | SB11 and SB12 | Apply. The metric of the `DDEATH` has no `record_kind`. |
 
