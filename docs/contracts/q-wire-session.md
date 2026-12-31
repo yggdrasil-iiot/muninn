@@ -61,17 +61,22 @@ Sparkplug gives `seq` and `bdSeq`. `seq` runs from 0 to 255 and wraps. `bdSeq` r
 - **SB15.** A consumer that requires the birth number uses no value from a faulty message, records it, raises an alarm, and does not count its `seq`. Because a faulty message can be a birth or a death, the consumer does not continue as if nothing arrived; it sets the edge to STALE and requests a Rebirth. This check runs before W22. A message that is malformed only under W22 still counts its `seq`, as before.
 - **SB16.** Within one `birth_stream`, the larger `birth_seq` is the later birth. `birth_seq` numbers can have gaps; a gap means nothing.
 - **SB17.** Two different streams have no order. A consumer must not decide which one is current from times or from the order of arrival alone. The JSON bridge asks the edge with a Rebirth; its contract has the steps.
-- **SB18.** A consumer that does not require the birth number may ignore both properties and keep its current session rules, except where SB20 requires it to read them. It must not reject a message because of them.
+- **SB18.** A consumer that does not require the birth number may ignore both properties and keep its current session rules, except where SB20 requires it to read them. It must not reject a message only because the properties are missing or faulty. If it uses the birth number to tell which birth a message belongs to, SB24 applies. Leaving a message out under SB24 is not a rejection under this rule.
 - **SB19.** A `DDEATH` counts its `seq`. The consumer ends the device immediately, even when an earlier `seq` is still missing, and does not treat its metric as a value or a missing reading. DATA of the same session with a later `seq` is rejected until a new `DBIRTH`. Late DATA with an earlier `seq` is still accepted as a record, but never as the current value. A `DBIRTH` with an earlier `seq` does not bring the device back. The end time is the payload timestamp of the `DDEATH`.
 - **SB20.** When an `NBIRTH` repeats the current `bdSeq`, a consumer that judges by `bdSeq` reads the birth number. A valid larger `birth_seq` in the same stream is a new birth and not a fault, even when the consumer saw no `NCMD`. In every other case, the consumer keeps its current rule. The same `bdSeq` alone does not prove the same connection, because `bdSeq` wraps.
+- **SB24.** A consumer that does not require the birth number, but uses a valid one to tell which birth a message belongs to, decides this before the message changes any state.
+  - (a) A message with the birth number of the last accepted `NBIRTH` belongs to the current birth. This is checked first.
+  - (b) A message belongs to an earlier birth when it has the birth number of the `NBIRTH` accepted just before the last one. It also belongs to an earlier birth when it is in the same stream as the last accepted `NBIRTH` or the one just before it and has a smaller `birth_seq` than that `NBIRTH`. Such a message, including an `NBIRTH`, does not change the values, the `seq`, or the death or return of a device in the current birth. A consumer that keeps records may write it as a record or a death of its own birth when it still knows that birth. Otherwise the consumer leaves it out and may count it.
+  - (c) A message other than an `NBIRTH` with a larger `birth_seq` in the stream of the last accepted `NBIRTH` shows that the consumer has not seen its `NBIRTH`. The consumer does not add it to the current birth. An `NBIRTH` in the same stream with a smaller `birth_seq` than a message already seen this way does not start normal processing again. When that message is a `DDEATH`, a later `NBIRTH` with the same birth number, and a `DBIRTH` of that birth sent before the `DDEATH`, do not bring the device back.
+  - (d) Every other birth number has no order (SB17). The consumer keeps its current session rules.
 
 ## Consumers
 
 | consumer | what this file requires | needed before Muninn sends it |
 | --- | --- | --- |
 | JSON bridge | Requires the number per edge (SB13 to SB17), SB19. | yes |
-| `vor` | SB18, SB19. Today it drops its cached values at a `DDEATH` but accepts `DATA` after it. | yes |
-| `forseti` bridge | SB18, SB19, SB20. Today it refuses a `DDEATH`, and ends the session as `session-ambiguous` when an `NBIRTH` repeats the `bdSeq` without an `NCMD`. | yes |
+| `vor` | SB18, SB19, SB24. Today it drops its cached values at a `DDEATH` but accepts `DATA` after it. | yes |
+| `forseti` bridge | SB18, SB19, SB20, SB24. Today it refuses a `DDEATH`, and ends the session as `session-ambiguous` when an `NBIRTH` repeats the `bdSeq` without an `NCMD`. | yes |
 
 ## Rollout order
 
@@ -105,6 +110,10 @@ To go back, take the setting of step 3 back first, then Muninn, then the consume
 | Consumer: each faulty form of the table in SB13 | No value used, recorded, alarm, edge STALE, and a Rebirth request when the number is required. |
 | Consumer: `DDEATH`, then `DATA` of the device, then a new birth | `DATA` is refused, then accepted after the `DBIRTH`; the null metric appears nowhere as a value. |
 | Consumer: `DDEATH` with `seq` 4 arrives before DATA with `seq` 3 | device ends at once; the DATA is kept as a record and is never the current value |
+| Consumer that uses the birth number: a `DATA`, `DBIRTH`, or `DDEATH` from an earlier birth arrives after the new `NBIRTH` and `DBIRTH` | Current values, current `seq`, and the device state in the current birth do not change. |
+| Consumer that uses the birth number: a `DBIRTH` with a larger `birth_seq` in the same stream arrives without its `NBIRTH` | Not added to the current birth; handled as a missed `NBIRTH`. |
+| Consumer that uses the birth number: births 10 and 11 of stream A, then birth 1 of a new stream B, then a late `DDEATH` of birth 10 of stream A | The device stays alive in the current birth. |
+| Consumer that uses the birth number: the `DDEATH` of birth 11 arrives before the `NBIRTH`, `DBIRTH`, and `DATA` of birth 11 | The device stays dead; the `DATA` is never the current value. |
 | Consumer that ignores the number | Same result with and without the two properties. |
 
 ## Open before acceptance
@@ -115,6 +124,7 @@ To go back, take the setting of step 3 back first, then Muninn, then the consume
 ## Limits
 
 - If an old copy of the store is put back without deleting it, numbers can repeat. A consumer can then show wrong values for a short time until it notices.
+- SB24 does not say how many earlier births a consumer remembers. A consumer that remembers one loses the record of a message that arrives after two later `NBIRTH`s. How often this happens was not measured.
 - The numbers do not show how many messages were lost. `seq` and `sample_seq` do that.
 - The properties add about 74 to 76 bytes to a message, measured with 20 members of type `Double`.
 - The official Sparkplug TCK 3.0.0 has an error in its optional check of property types: it compares the datatype code with the protobuf field number. A `String` property therefore fails there, although it follows the specification.
