@@ -4,7 +4,7 @@
 
 - Version: 3
 - Draft, 2026-12-28, last changed 2026-12-31. The owner approved this draft on 2026-12-31 as the basis for implementation. It is not implemented.
-- v3 is used together with `q-wire-session.md`: the birth number and the `DDEATH`. The two are deployed as one step in Muninn.
+- v3 and `q-wire-session.md` are deployed as separate steps in Muninn. The birth number comes first. v3 follows once the three consumers handle W28, W30 and W31. The `DDEATH` follows the rollout order in `q-wire-session.md`.
 - Change rule: after acceptance, a change to a field or a rule of this file is a new version.
 - Owner: `muninn` (the producer)
 - Consumers: `vor`, the `forseti` bridge, the `sparkplug-governance-lab` JSON bridge
