@@ -1,9 +1,11 @@
 package yggdrasil.muninn;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
@@ -12,6 +14,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import org.eclipse.tahu.message.SparkplugBPayloadEncoder;
@@ -117,7 +120,7 @@ final class ReconnectSession {
     private static final long LAST_TAKE_OVER_MS = 2_000;
 
     private final LinkFactory links;
-    private final EdgeSession.Verifier verifier;
+    private final RegistryWatch registry;
     private final String device;
     private final EdgeSession.Sampler sampler;
     private final String group;
@@ -127,6 +130,8 @@ final class ReconnectSession {
     private final SessionNumbers numbers;
     /** Replaced only by tests, before the session starts. */
     BirthClock clock = new BirthClock(System::currentTimeMillis);
+    /** Runs after each read of a stored sample; only tests set it. */
+    Runnable storeRead = () -> { };
     private final BlockingQueue<Signal> queue = new LinkedBlockingQueue<>();
     private final ExecutorService connector = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "mqtt-connect");
@@ -148,9 +153,15 @@ final class ReconnectSession {
     private SessionNumbers.BirthNumber number;
     private long seq;
     private boolean hostOnline;
-    private long lastOnline = Long.MIN_VALUE;
+    private final HostTimes host = new HostTimes();
+    /** The birth of this connection may begin once the registry was asked. */
+    private boolean birthDue;
+    /** The connection whose Rebirth request no birth has answered yet, or 0. */
+    private final AtomicInteger asked = new AtomicInteger();
     private long wait;
     private long retryAt;
+    /** When the last publish that the link took began. */
+    private long publishedAt;
     private long liveSince;
     private long bornAt;
     private long nextSample;
@@ -160,6 +171,15 @@ final class ReconnectSession {
     private final TreeMap<Long, SampleStore.Entry> due = new TreeMap<>();
     /** Owed samples the disk did not give back; they are tried again. */
     private final TreeMap<Long, SampleStore.Entry> unread = new TreeMap<>();
+    /** Owed samples read under another definition than the current birth's; kept across connections. */
+    private final TreeMap<Long, SampleStore.Entry> parked = new TreeMap<>();
+    /** Read but not stored when a Rebirth was asked for: sent after that birth. */
+    private final List<SampleRecord> held = new ArrayList<>();
+    /** Where the replay of the next connection starts, or -1. The store's own mark also covers {@link #parked}. */
+    private long planFrom = -1;
+    private long markRetryAt = Long.MIN_VALUE;
+    /** The governed inputs are refused: nothing more is sent, only stored. */
+    private boolean refused;
     private long diskRetryAt;
     private long replayDoneAt = -1;
     private long lastProgress = Long.MIN_VALUE;
@@ -178,30 +198,31 @@ final class ReconnectSession {
     private String lastStoreError;
 
     /** A session of event records; {@code o.periodMs()} is how often they are taken over. */
-    ReconnectSession(LinkFactory links, EdgeSession.Verifier verifier, EventSource source, String group, String edge,
-            EdgeSession.Birth first, SampleStore store, SessionNumbers numbers, Options options)
+    ReconnectSession(LinkFactory links, RegistryWatch registry, EventSource source, String group, String edge,
+            SampleStore store, SessionNumbers numbers, Options options)
             throws ProvenanceException {
-        this(links, verifier, null, java.util.Objects.requireNonNull(source), group, edge, first,
+        this(links, registry, null, java.util.Objects.requireNonNull(source), group, edge,
                 java.util.Objects.requireNonNull(store), numbers, options);
     }
 
     /** @param store null to number the samples only */
-    ReconnectSession(LinkFactory links, EdgeSession.Verifier verifier, EdgeSession.Sampler sampler, String group,
-            String edge, EdgeSession.Birth first, SampleStore store, SessionNumbers numbers, Options options)
+    ReconnectSession(LinkFactory links, RegistryWatch registry, EdgeSession.Sampler sampler, String group,
+            String edge, SampleStore store, SessionNumbers numbers, Options options)
             throws ProvenanceException {
-        this(links, verifier, sampler, null, group, edge, first, store, numbers, options);
+        this(links, registry, sampler, null, group, edge, store, numbers, options);
     }
 
-    private ReconnectSession(LinkFactory links, EdgeSession.Verifier verifier, EdgeSession.Sampler sampler,
-            EventSource source, String group, String edge, EdgeSession.Birth first, SampleStore store,
+    private ReconnectSession(LinkFactory links, RegistryWatch registry, EdgeSession.Sampler sampler,
+            EventSource source, String group, String edge, SampleStore store,
             SessionNumbers numbers, Options options) throws ProvenanceException {
         this.numbers = numbers;
+        EdgeSession.Birth first = registry.latest();
         if (first.device() == null) {
             throw new IllegalArgumentException("sample numbers need a device");
         }
         this.links = links;
         this.device = first.device();
-        this.verifier = verifier;
+        this.registry = registry;
         this.sampler = sampler;
         this.source = source;
         this.group = group;
@@ -232,13 +253,15 @@ final class ReconnectSession {
 
     /**
      * Runs until {@code maxCycles} samples were taken ({@code 0} = until {@link #requestStop}); the exit
-     * code is 0 after a stop and 1 when the governed inputs no longer verify at a birth.
+     * code is 0 after a stop and 1 when the governed inputs no longer verify.
      */
     int run() throws Exception {
         try {
-            if (store != null && store.replayFrom() < 0) {
+            if (store != null) {
                 oweFromStart();
             }
+            planFrom = store == null ? -1 : store.replayFrom();
+            registry.start(() -> queue.add(new Signal(ANY, new EdgeSession.RegistryNews())));
             beginConnect();
             nextSample = mono();
             while (true) {
@@ -253,7 +276,7 @@ final class ReconnectSession {
                     cycle();
                     if (o.maxCycles() > 0 && cycles >= o.maxCycles()) {
                         stop();
-                        return 0;
+                        return registry.ended() == null ? 0 : 1;
                     }
                     Signal ready;
                     while ((ready = queue.poll()) != null) {
@@ -279,6 +302,7 @@ final class ReconnectSession {
             }
             throw e;
         } finally {
+            registry.close();
             connector.shutdown();
             connector.awaitTermination(2, TimeUnit.SECONDS);   // an attempt that is still open then counts as sent
             for (Signal s; (s = queue.poll()) != null;) {
@@ -302,6 +326,16 @@ final class ReconnectSession {
             stop();
             return 0;
         }
+        if (s.what() instanceof EdgeSession.RegistryNews) {
+            String why = registry.ended();
+            if (why != null) {
+                System.err.println("[MUNINN] refuse: " + why);
+                refused = true;
+                stop();
+                return 1;
+            }
+            return birthIfReady();
+        }
         if (s.generation() != generation || state == State.BACKOFF) {
             return null;
         }
@@ -311,9 +345,9 @@ final class ReconnectSession {
         } else if (s.what() instanceof Connected) {
             state = State.WAITING_HOST;
             log("broker connected, bdSeq " + bdSeq);
-            if (o.primaryHost() == null || hostOnline) {
-                return birth(true);
-            }
+            registry.connected();
+            birthDue = o.primaryHost() == null || hostOnline;
+            return birthIfReady();
         } else if (s.what() instanceof ConnectFailed f) {
             if (!f.sent()) {
                 numbers.bdSeqNotSent();
@@ -322,16 +356,14 @@ final class ReconnectSession {
         } else if (s.what() instanceof EdgeSession.ConnectionLost lost) {
             broken("connection lost: " + lost.cause(), s.at());
         } else if (s.what() instanceof EdgeSession.Rebirth) {
-            return state == State.LIVE ? birth(false) : null;
+            return state == State.LIVE && asked.get() == generation ? birth(false, registry.latest()) : null;
         } else if (s.what() instanceof EdgeSession.HostState h && o.primaryHost() != null
-                && h.timestamp() >= lastOnline) {
+                && host.accept(h)) {
             hostOnline = h.online();
-            if (h.online()) {
-                lastOnline = h.timestamp();
-                if (state == State.WAITING_HOST) {
-                    return birth(true);
-                }
-            } else if (state == State.LIVE) {
+            if (state == State.WAITING_HOST) {
+                birthDue = hostOnline;
+                return birthIfReady();
+            } else if (!hostOnline && state == State.LIVE) {
                 restart("host " + o.primaryHost() + " offline", s.at());
             }
         }
@@ -342,6 +374,7 @@ final class ReconnectSession {
 
     private void beginConnect() throws Exception {
         generation++;
+        birthDue = false;
         state = State.CONNECTING;
         hostOnline = false;
         bdSeq = numbers.nextBdSeq();
@@ -349,7 +382,12 @@ final class ReconnectSession {
         clock.connected();
         int g = generation;
         byte[] will = encode(SparkplugCodec.buildNdeath(bdSeq));
-        Link l = links.open(e -> queue.add(new Signal(g, e)), c -> queue.add(new Signal(g, c)));
+        Link l = links.open(e -> {
+            // One waiting request is enough: the birth that answers it answers all of them (SB7).
+            if (!(e instanceof EdgeSession.Rebirth) || asked.getAndAccumulate(g, Math::max) != g) {
+                queue.add(new Signal(g, e));
+            }
+        }, c -> queue.add(new Signal(g, c)));
         link = l;
         connector.execute(() -> {
             try {
@@ -440,47 +478,54 @@ final class ReconnectSession {
         definitionSha256 = Sha256.hex(b.definitionBytes());
     }
 
-    /** @param connected a new connection (which owes a replay), not a rebirth asked for by NCMD */
-    private Integer birth(boolean connected) throws Exception {
-        SessionNumbers.BirthNumber n;
+    private Integer birthIfReady() throws Exception {
+        EdgeSession.Birth inputs = birthDue && state == State.WAITING_HOST ? registry.ready() : null;
+        return inputs == null ? null : birth(true, inputs);
+    }
+
+    /**
+     * From the inputs verified last (SB8).
+     *
+     * @param connected a new connection (which owes a replay), not a rebirth asked for by NCMD
+     */
+    private Integer birth(boolean connected, EdgeSession.Birth inputs) throws Exception {
+        birthDue = false;
+        String before = definitionSha256;
         try {
-            EdgeSession.Birth b = verifier.verify();
-            if (b.device() == null) {
-                throw new ProvenanceException("the hierarchy names no device");
-            }
-            if (!b.device().equals(device)) {
-                // The store and the confirmations belong to one device; a new start names the new one.
-                throw new ProvenanceException("the hierarchy moved this instance from device " + device + " to "
-                        + b.device());
-            }
-            n = numbers.nextBirth();
-            if (n != null && b.definition().members().isEmpty()) {
-                throw new ProvenanceException("the definition has no members, so no data could carry a birth number");
-            }
-            use(b);
+            use(inputs);
         } catch (ProvenanceException e) {
             System.err.println("[MUNINN] refuse: " + e.getMessage());
-            close();
-            state = State.BACKOFF;
+            refused = true;
+            stop();
             return 1;
         }
+        SessionNumbers.BirthNumber n = numbers.nextBirth();
         List<SampledMember> now = source == null ? sample() : null;
-        long at = mono();
+        if (registry.ended() != null) {
+            return null;   // the news of it waits in the queue
+        }
         if (n != null && now != null && now.isEmpty()) {
-            broken("no birth: the instance has no member of the definition", at);
+            broken("no birth: the instance has no member of the definition", publishedAt);
             return null;
         }
         try {
             number = n;
             seq = 0;
-            bornAt = clock.next();
+            bornAt = clock.next();   // may wait
+            if (registry.ended() != null) {
+                return null;
+            }
+            long at = mono();
+            asked.set(0);   // a request from here on gets a birth of its own
             link.publish(topic("NBIRTH", null),
                     encode(SparkplugCodec.buildSessionNbirth(birth.definitionBytes(), bdSeq, bornAt)), 0);
             link.publish(topic("DBIRTH", birth.device()), encode(source == null
                     ? SparkplugCodec.buildDbirth(now, nextSeq())
                     : SparkplugCodec.buildJoiningDbirth(source.birth(bornAt), nextSeq())), 0);
+            publishedAt = at;
         } catch (Exception e) {
-            broken("birth failed: " + e.getMessage(), at);
+            // As in send(): a Rebirth reads before it publishes, and the link may have been gone since before that.
+            broken("birth failed: " + e.getMessage(), publishedAt);
             return null;
         }
         state = State.LIVE;
@@ -488,8 +533,29 @@ final class ReconnectSession {
             liveSince = mono();
             log("born, bdSeq " + bdSeq + ", definition " + definitionSha256.substring(0, 12));
             planReplay();
+        } else if (!before.equals(definitionSha256)) {
+            replan();
+        }
+        while (state == State.LIVE && !held.isEmpty() && asked.get() != generation) {   // else after the next birth
+            SampleRecord r = held.remove(0);
+            if (r.definitionSha256().equals(definitionSha256)) {
+                send(r, true, null);   // older than this birth, so never the current value
+            } else {
+                log("ALARM: not sent, read under another definition: " + r.stream() + ": " + r.seq());
+            }
         }
         return null;
+    }
+
+    /** A sample just read: sent now, or after the birth that was asked for in the meantime (SB7). */
+    private void sendNew(SampleRecord r, SampleStore.Entry e) {
+        if (asked.get() != generation) {
+            send(r, false, e);
+        } else if (e != null) {
+            due.put(e.ordinal, e);
+        } else {
+            held.add(r);
+        }
     }
 
     // --- samples ----------------------------------------------------------------------------------
@@ -554,8 +620,13 @@ final class ReconnectSession {
             nextNumber++;
             cycles++;
             source.stored(mono());
-            if (state == State.LIVE && sendable(e)) {
-                send(r, false, e);
+            if (state != State.LIVE || refused) {
+                continue;   // stored; the next connection or process sends it
+            }
+            if (sendable(e)) {
+                sendNew(r, e);
+            } else {
+                plan(List.of(e), Set.of());
             }
         }
     }
@@ -579,8 +650,8 @@ final class ReconnectSession {
                 }
             }
             cycles++;
-            if (state == State.LIVE) {
-                send(r, false, e);
+            if (state == State.LIVE && !refused) {
+                sendNew(r, e);
             }
         }
         keepStore();
@@ -588,11 +659,15 @@ final class ReconnectSession {
 
     private void keepStore() {
         if (store != null) {
-            if (state == State.LIVE) {
+            if (state == State.LIVE && !refused) {
                 retryUnconfirmed();
                 replay();
             }
             store.enforce(System.currentTimeMillis());
+            while (!parked.isEmpty() && !store.holds(parked.firstEntry().getValue())) {
+                parked.pollFirstEntry();
+            }
+            markParked();
             if (mono() >= nextConfirmedSave) {
                 nextConfirmedSave = mono() + SAVE_CONFIRMED_MS;
                 try {
@@ -604,8 +679,12 @@ final class ReconnectSession {
         }
     }
 
-    /** {@code false} when the link broke; the session is then backing off. */
+    /** {@code false} when the link broke and the session is backing off, or when it is refused (SB8). */
     private boolean send(SampleRecord r, boolean replay, SampleStore.Entry e) {
+        refused |= registry.ended() != null;   // may be decided at any time, also within a cycle
+        if (refused) {
+            return false;
+        }
         long at = mono();
         if (e != null) {
             e.sentAt = at;   // before the attempt: one that fails is owed again by owe()
@@ -614,9 +693,11 @@ final class ReconnectSession {
         try {
             link.publish(topic("DDATA", r.device()), encode(SparkplugCodec.buildNumberedDdata(r, nextSeq(), replay)), 0);
         } catch (Exception x) {
-            broken("publish failed: " + x.getMessage(), at);
+            // The link may have been gone since the last publish it took: a slow read lies in between.
+            broken("publish failed: " + x.getMessage(), publishedAt);
             return false;
         }
+        publishedAt = at;
         return true;
     }
 
@@ -631,6 +712,9 @@ final class ReconnectSession {
             for (int i = all.size() - 1; i >= 0 && all.get(i).readAt >= since; i--) {
                 from = all.get(i).ordinal;
             }
+        }
+        if (store.replayFrom() >= 0) {
+            from = Math.min(from, store.replayFrom());
         }
         try {
             store.replayFrom(from, stream, 0);
@@ -662,8 +746,10 @@ final class ReconnectSession {
                 break;
             }
         }
+        planFrom = from;
         try {
-            store.replayFrom(from, stream, nextNumber);
+            // A new process does not know what is parked, so its replay starts there.
+            store.replayFrom(parked.isEmpty() ? from : Math.min(from, parked.firstKey()), stream, nextNumber);
         } catch (IOException e) {
             log("start of the replay not saved: " + e.getMessage());
         }
@@ -672,29 +758,84 @@ final class ReconnectSession {
     private void forgetReplay() {
         due.clear();
         unread.clear();
+        held.clear();
         replayDoneAt = -1;
     }
 
     private void planReplay() {
         forgetReplay();
-        if (store == null || store.replayFrom() < 0) {
+        if (store == null || planFrom < 0 && parked.isEmpty()) {
             return;
         }
+        TreeMap<Long, SampleStore.Entry> owed = new TreeMap<>(parked);
+        if (planFrom >= 0) {
+            store.from(planFrom).forEach(e -> owed.put(e.ordinal, e));
+        }
+        divide(owed);
+        log("replay: " + due.size() + " samples owed, store " + store.bytes() + " bytes"
+                + (due.isEmpty() ? "" : ", oldest " + (System.currentTimeMillis() - due.firstEntry().getValue().readAt)
+                        + " ms"));
+    }
+
+    /** The definition changed at a birth on the same connection: what is owed is divided again. */
+    private void replan() {
+        TreeMap<Long, SampleStore.Entry> owed = new TreeMap<>(due);
+        owed.putAll(unread);
+        owed.putAll(parked);
+        due.clear();
+        unread.clear();
+        replayDoneAt = -1;
+        divide(owed);
+    }
+
+    private void divide(TreeMap<Long, SampleStore.Entry> owed) {
+        Set<Long> said = Set.copyOf(parked.keySet());
+        parked.clear();
+        plan(owed.values(), said);
+        if (planFrom < 0 && !due.isEmpty()) {
+            planFrom = due.firstKey();
+        }
+    }
+
+    /**
+     * What cannot be sent under this definition is said by its numbers and kept, in case that definition returns.
+     *
+     * @param said ordinals an alarm has named already
+     */
+    private void plan(Iterable<SampleStore.Entry> owed, Set<Long> said) {
         Map<String, NumberRanges> other = new LinkedHashMap<>();
-        for (SampleStore.Entry e : store.from(store.replayFrom())) {
+        for (SampleStore.Entry e : owed) {
             if (e.confirmed) {
                 continue;
             }
             if (sendable(e)) {
                 due.put(e.ordinal, e);
             } else {
-                other.computeIfAbsent(e.stream, x -> new NumberRanges()).add(e.seq, e.seq);
+                parked.put(e.ordinal, e);
+                if (!said.contains(e.ordinal)) {
+                    other.computeIfAbsent(e.stream, x -> new NumberRanges()).add(e.seq, e.seq);
+                }
             }
         }
-        other.forEach((s, r) -> log("not sent, read under another definition or device: " + s + ": " + r));
-        log("replay: " + due.size() + " samples owed, store " + store.bytes() + " bytes"
-                + (due.isEmpty() ? "" : ", oldest " + (System.currentTimeMillis() - due.firstEntry().getValue().readAt)
-                        + " ms"));
+        other.forEach((s, r) -> log("ALARM: not sent, read under another definition or device: " + s + ": " + r));
+        markParked();
+    }
+
+    /** The store's mark covers every parked sample, so that a new process under their definition sends them. */
+    private void markParked() {
+        if (store == null) {
+            return;
+        }
+        boolean covered = parked.isEmpty() || store.replayFrom() >= 0 && store.replayFrom() <= parked.firstKey();
+        if (covered && store.replayFromSaved() || mono() < markRetryAt) {
+            return;
+        }
+        try {
+            store.replayFrom(covered ? store.replayFrom() : parked.firstKey(), stream, nextNumber);
+        } catch (IOException x) {
+            log("start of the replay not saved, trying again: " + x.getMessage());
+            markRetryAt = mono() + DISK_RETRY_MS;
+        }
     }
 
     private boolean sendable(SampleStore.Entry e) {
@@ -708,6 +849,9 @@ final class ReconnectSession {
             unread.clear();
         }
         for (int i = 0; i < o.replayBatch() && !due.isEmpty() && (i == 0 || mono() < nextSample); i++) {
+            if (asked.get() == generation) {
+                return;   // no replay before the birth that was asked for (SB7)
+            }
             SampleStore.Entry e = due.pollFirstEntry().getValue();
             if (!store.holds(e) || e.confirmed || !sendable(e)) {
                 i--;
@@ -716,6 +860,7 @@ final class ReconnectSession {
             SampleRecord r;
             try {
                 r = store.read(e);
+                storeRead.run();
             } catch (SampleStore.Damaged x) {
                 log("not sent again: " + x.getMessage());
                 e.sends++;
@@ -729,17 +874,27 @@ final class ReconnectSession {
                 unread.put(e.ordinal, e);
                 continue;
             }
+            if (asked.get() == generation) {
+                due.put(e.ordinal, e);   // asked for while the disk was read
+                return;
+            }
             if (!send(r, true, e)) {
                 return;
             }
         }
-        if (due.isEmpty() && unread.isEmpty() && store.replayFrom() >= 0) {
+        if (due.isEmpty() && unread.isEmpty() && (planFrom >= 0 || parked.isEmpty() && store.replayFrom() >= 0)) {
             if (replayDoneAt < 0) {
                 replayDoneAt = mono();
                 log("replay sent");
             } else if (mono() - replayDoneAt >= o.marginMs() && mono() >= diskRetryAt) {
                 try {
-                    store.clearReplayFrom();   // the link outlived the margin, so the end of the replay went out too
+                    // The link outlived the margin, so the end of the replay went out too.
+                    if (parked.isEmpty()) {
+                        store.clearReplayFrom();
+                    } else {
+                        store.replayFrom(parked.firstKey(), stream, nextNumber);
+                    }
+                    planFrom = -1;
                 } catch (IOException x) {
                     log("end of the replay not saved, trying again: " + x.getMessage());
                     diskRetryAt = mono() + DISK_RETRY_MS;

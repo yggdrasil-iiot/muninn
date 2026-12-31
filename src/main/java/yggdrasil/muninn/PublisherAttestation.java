@@ -3,10 +3,12 @@ package yggdrasil.muninn;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
@@ -58,8 +60,17 @@ public final class PublisherAttestation {
     private PublisherAttestation() {
     }
 
-    /** Verifies the envelope and returns the publisher it was signed by. */
-    public static String verify(Path registryDir, String ref, String version, byte[] canonicalBytes,
+    /** Verifies the envelope and the publisher's grant, and returns the publisher it was signed by. */
+    static String verify(RegistryReads reads, Path registryDir, String ref, String version, byte[] canonicalBytes,
+            byte[] manifestBytes, MuninnManifest manifest, byte[] envelopeBytes) throws ProvenanceException {
+        String publisher = signed(reads, registryDir, ref, version, canonicalBytes, manifestBytes, manifest,
+                envelopeBytes);
+        granted(reads, registryDir, publisher, manifest, ref);
+        return publisher;
+    }
+
+    /** Without the grant: reads the keys, not the policy. */
+    static String signed(RegistryReads reads, Path registryDir, String ref, String version, byte[] canonicalBytes,
             byte[] manifestBytes, MuninnManifest manifest, byte[] envelopeBytes) throws ProvenanceException {
         JsonNode env;
         try {
@@ -93,7 +104,7 @@ public final class PublisherAttestation {
         }
 
         // The publisher comes from the unverified payload only to pick the keys; it counts once a key verifies.
-        List<PublicKey> keys = keysFor(registryDir, publisher);
+        List<PublicKey> keys = keysFor(reads, registryDir, publisher);
         if (keys.isEmpty()) {
             throw refuse("publisher '" + publisher + "' has no registered key");
         }
@@ -134,13 +145,17 @@ public final class PublisherAttestation {
                 || !manifest.defRef().equals(deps.get(0).path("digest").path("gitCommit").asText())) {
             throw refuse("statement git commit does not match manifest defRef");
         }
-        // Bifrost policy, not part of the statement: removing the grant stops the next birth.
-        if (ActivationPolicy.load(registryDir).grant(publisher, "publish", TARGET, manifest.kindOrDefault(), ref)
+        return publisher;
+    }
+
+    /** Bifrost policy, not part of the statement: whether {@code publisher} still may publish this. */
+    static void granted(RegistryReads reads, Path registryDir, String publisher, MuninnManifest manifest, String ref)
+            throws ProvenanceException {
+        if (ActivationPolicy.load(reads, registryDir).grant(publisher, "publish", TARGET, manifest.kindOrDefault(), ref)
                 == null) {
             throw refuse("policy does not grant '" + publisher + "' publish on " + manifest.kindOrDefault() + " "
                     + ref);
         }
-        return publisher;
     }
 
     /** PAE(type, body) = "DSSEv1" SP LEN(type) SP type SP LEN(body) SP body, LEN in ASCII decimal bytes. */
@@ -154,16 +169,16 @@ public final class PublisherAttestation {
         return out.toByteArray();
     }
 
-    /** Ed25519 public keys registered for {@code principal}; an absent file registers nobody. */
-    static List<PublicKey> keysFor(Path registryDir, String principal) throws ProvenanceException {
-        Path f = registryDir.resolve("identity").resolve("authorized-keys.jsonl");
+    /** Ed25519 public keys registered for {@code principal}; an empty file registers nobody. */
+    static List<PublicKey> keysFor(RegistryReads reads, Path registryDir, String principal) throws ProvenanceException {
+        byte[] file = reads.identity(registryDir, "authorized-keys.jsonl");
         List<PublicKey> out = new ArrayList<>();
-        if (!Files.isRegularFile(f)) {
-            return out;
-        }
         try {
             KeyFactory kf = KeyFactory.getInstance("Ed25519");
-            for (String line : Files.readAllLines(f, StandardCharsets.UTF_8)) {
+            // As Files.readAllLines reads: bytes that are not UTF-8 are an error, not a replacement character.
+            BufferedReader lines = new BufferedReader(new InputStreamReader(new ByteArrayInputStream(file),
+                    StandardCharsets.UTF_8.newDecoder()));
+            for (String line = lines.readLine(); line != null; line = lines.readLine()) {
                 if (line.isBlank()) {
                     continue;
                 }

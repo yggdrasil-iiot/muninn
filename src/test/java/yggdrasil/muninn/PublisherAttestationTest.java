@@ -1,6 +1,7 @@
 package yggdrasil.muninn;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -15,8 +16,11 @@ import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.Signature;
 import java.util.Base64;
+import java.util.List;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
@@ -157,10 +161,123 @@ class PublisherAttestationTest {
     @Test
     void unregisteredPublisherIsRefused(@TempDir Path registry) throws Exception {
         signedPublication(registry, keyPair());
-        Files.delete(registry.resolve("identity").resolve("authorized-keys.jsonl"));
+        Path keys = registry.resolve("identity").resolve("authorized-keys.jsonl");
+        Files.write(keys, new byte[0]);
         ProvenanceException e = assertThrows(ProvenanceException.class,
                 () -> ProvenanceVerifier.verify(registry, REF, VERSION, true));
         assertTrue(e.getMessage().contains("no registered key"), e.getMessage());
+        assertFalse(e instanceof RegistryUnreadableException, "an empty list is a revocation");
+        Files.delete(keys);
+        assertThrows(RegistryUnreadableException.class, () -> ProvenanceVerifier.verify(registry, REF, VERSION, true));
+    }
+
+    @Test
+    void whatIsNoRegularFileIsRefusedNotUnreadable(@TempDir Path registry) throws Exception {
+        Path d = signedPublication(registry, keyPair());
+        Path identity = registry.resolve("identity");
+        for (Path f : List.of(d.resolve("recipe-setpoints.yaml"), d.resolve("manifest.json"),
+                d.resolve("manifest.dsse.json"), identity.resolve("authorized-keys.jsonl"),
+                identity.resolve("activation-policy.json"))) {
+            Path away = registry.resolve("away");
+            Files.move(f, away);
+            Files.createDirectory(f);
+            ProvenanceException e = assertThrows(ProvenanceException.class,
+                    () -> ProvenanceVerifier.verify(registry, REF, VERSION, false));
+            assertTrue(e.getMessage().contains("not a regular file"), e.getMessage());
+            assertFalse(e instanceof RegistryUnreadableException);
+            Files.delete(f);
+            Files.move(away, f);
+        }
+        ProvenanceVerifier.verify(registry, REF, VERSION, true);
+    }
+
+    /** Absent would mean unsigned, which a flag may allow. */
+    @Test
+    void whatIsGoneBetweenTheLookAndTheReadIsNotAbsent(@TempDir Path dir) throws Exception {
+        Path f = Files.write(dir.resolve("manifest.dsse.json"), new byte[] {1});
+        assertThrows(RegistryUnreadableException.class, () -> RegistryReads.optional(f, g -> {
+            Files.delete(g);
+            return Files.readAllBytes(g);
+        }));
+        assertNull(RegistryReads.optional(f));
+    }
+
+    /** Two directories on Linux, and on Windows where a directory tells case apart; the bytes tell on any other too. */
+    @Test
+    void pathsThatDifferInCaseShareNoBytes(@TempDir Path dir) throws Exception {
+        RegistryReads reads = new RegistryReads();
+        Path upper = dir.resolve("Registry");
+        Path lower = dir.resolve("registry");
+        Files.createDirectories(upper.resolve("identity"));
+        Files.write(upper.resolve("identity").resolve("k"), new byte[] {1});
+        assertEquals(1, reads.identity(upper, "k")[0]);
+        Files.createDirectories(lower.resolve("identity"));
+        Files.write(lower.resolve("identity").resolve("k"), new byte[] {2});
+        assertEquals(2, reads.identity(lower, "k")[0]);
+        assertEquals(1, reads.identity(upper, "k")[0], "read once for each path");
+    }
+
+    /** The bytes would be the right ones. */
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void aPipeIsRefused(@TempDir Path registry) throws Exception {
+        Path f = signedPublication(registry, keyPair()).resolve("recipe-setpoints.yaml");
+        byte[] bytes = Files.readAllBytes(f);
+        Files.delete(f);
+        assertEquals(0, new ProcessBuilder("mkfifo", f.toString()).start().waitFor());
+        Thread writer = new Thread(() -> {
+            try {
+                Files.write(f, bytes, java.nio.file.StandardOpenOption.WRITE);
+            } catch (java.io.IOException e) {
+                // nobody reads it
+            }
+        });
+        writer.setDaemon(true);
+        writer.start();
+        ProvenanceException e = assertThrows(ProvenanceException.class,
+                () -> ProvenanceVerifier.verify(registry, REF, VERSION, true));
+        assertTrue(e.getMessage().contains("not a regular file"), e.getMessage());
+    }
+
+    /** {@code link/..} is the parent of what the link names, for the keys and the policy as for the recipe. */
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void theKeysComeFromTheRegistryOfTheRecipe(@TempDir Path dir) throws Exception {
+        Path data = dir.resolve("data").resolve("registry");
+        Path work = dir.resolve("work");
+        Files.createDirectories(data.resolve("sub"));
+        Files.createDirectories(work);
+        signedPublication(data, keyPair());
+        Path link = Files.createSymbolicLink(work.resolve("link"), data.resolve("sub"));
+        Path given = link.resolve("..");
+        ProvenanceVerifier.verify(given, REF, VERSION, true);
+        Files.move(data.resolve("identity"), work.resolve("identity"));
+        assertThrows(RegistryUnreadableException.class, () -> ProvenanceVerifier.verify(given, REF, VERSION, true));
+    }
+
+    /** The key of the publisher is fine; the damage is in the name of somebody else. */
+    @Test
+    void aKeyFileThatIsNoUtf8IsRefused(@TempDir Path registry) throws Exception {
+        signedPublication(registry, keyPair());
+        Path keys = registry.resolve("identity").resolve("authorized-keys.jsonl");
+        byte[] good = Files.readAllBytes(keys);
+        register(registry, "some?body", keyPair());
+        byte[] bad = Files.readAllBytes(keys);
+        ProvenanceVerifier.verify(registry, REF, VERSION, true);
+        bad[new String(bad, StandardCharsets.US_ASCII).indexOf('?', good.length)] = (byte) 0xFF;
+        Files.write(keys, bad);
+        ProvenanceException e = assertThrows(ProvenanceException.class,
+                () -> ProvenanceVerifier.verify(registry, REF, VERSION, true));
+        assertTrue(e.getMessage().contains("unreadable authorized-keys.jsonl"), e.getMessage());
+        assertFalse(e instanceof RegistryUnreadableException, "it was read, and is wrong");
+    }
+
+    /** JSON allows U+2028 within a string; it ends no line. */
+    @Test
+    void onlyALineBreakEndsAKey(@TempDir Path registry) throws Exception {
+        signedPublication(registry, keyPair());
+        register(registry, "some\u2028body", keyPair());
+        ProvenanceVerifier.verify(registry, REF, VERSION, true);
     }
 
     @Test
@@ -236,12 +353,16 @@ class PublisherAttestationTest {
     }
 
     @Test
-    void noPolicyFileGrantsNothing(@TempDir Path registry) throws Exception {
+    void aPolicyWithoutRulesGrantsNothingAndAMissingOneIsUnreadable(@TempDir Path registry) throws Exception {
         signedPublication(registry, keyPair());
-        Files.delete(registry.resolve("identity").resolve("activation-policy.json"));
+        Path policy = registry.resolve("identity").resolve("activation-policy.json");
+        Files.writeString(policy, "{\"default\":\"deny\",\"rules\":[]}");
         ProvenanceException e = assertThrows(ProvenanceException.class,
                 () -> ProvenanceVerifier.verify(registry, REF, VERSION, false));
         assertTrue(e.getMessage().contains("does not grant"), e.getMessage());
+        assertFalse(e instanceof RegistryUnreadableException, "an empty list is a revocation");
+        Files.delete(policy);
+        assertThrows(RegistryUnreadableException.class, () -> ProvenanceVerifier.verify(registry, REF, VERSION, false));
     }
 
     @Test

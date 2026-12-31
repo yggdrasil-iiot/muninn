@@ -52,18 +52,18 @@ final class MappingAttestation {
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     /** A verified head attestation. */
-    record Head(long version, String publishedBy, String approvedBy, Instant expires) {
+    record Head(long version, String publishedBy, String approvedBy, Instant signedAt, Instant expires) {
     }
 
     private MappingAttestation() {
     }
 
     /** Verifies the approval envelope of {@code release}; returns its approval id. */
-    static String approval(Path registryDir, JsonNode release, byte[] envelope) throws ProvenanceException {
+    static String approval(RegistryReads reads, Path registryDir, JsonNode release, byte[] envelope) throws ProvenanceException {
         JsonNode receipt = release.path("approval").path("payload");
         String proposer = receipt.path("proposedBy").asText("");
         String approver = receipt.path("approvedBy").asText("");
-        JsonNode statement = signedByBoth(registryDir, envelope, proposer, approver, "approval");
+        JsonNode statement = signedByBoth(reads, registryDir, envelope, proposer, approver, "approval");
         if (!STATEMENT.equals(statement.path("_type").asText())
                 || !APPROVAL.equals(statement.path("predicateType").asText())
                 || !statement.path("predicate").equals(receipt)) {
@@ -86,16 +86,27 @@ final class MappingAttestation {
         return receipt.path("approvalId").asText();
     }
 
-    /** Verifies the head envelope of {@code stream} against the head bytes and the release they name. */
-    static Head head(Path registryDir, String stream, byte[] headBytes, JsonNode head, JsonNode release,
-            byte[] envelope, Instant now) throws ProvenanceException {
+    /**
+     * Verifies the head envelope of {@code stream} against the head bytes and the release they name. Whether it
+     * holds now is {@link #holds}, asked last: the time must not hide anything else that is wrong.
+     */
+    static Head head(RegistryReads reads, Path registryDir, String stream, byte[] headBytes, JsonNode head, JsonNode release,
+            byte[] envelope) throws ProvenanceException {
+        Head h = headSigned(reads, registryDir, stream, headBytes, head, release, envelope);
+        granted(reads, registryDir, stream, h.publishedBy(), h.approvedBy());
+        return h;
+    }
+
+    /** Without the grants: reads the keys, not the policy. */
+    static Head headSigned(RegistryReads reads, Path registryDir, String stream, byte[] headBytes, JsonNode head, JsonNode release,
+            byte[] envelope) throws ProvenanceException {
         JsonNode claimed = payload(envelope, "head").path("predicate");
         String by = claimed.path("publishedBy").asText("");
         String approved = claimed.path("approvedBy").asText("");
         if (by.equals(approved)) {
             throw refuse("head", "publisher and approver must be two principals");
         }
-        JsonNode s = signedByBoth(registryDir, envelope, by, approved, "head");
+        JsonNode s = signedByBoth(reads, registryDir, envelope, by, approved, "head");
         JsonNode p = s.path("predicate");
         Set<String> names = new HashSet<>();
         p.fieldNames().forEachRemaining(names::add);
@@ -131,28 +142,36 @@ final class MappingAttestation {
         if (!match) {
             throw refuse("head", "signed subject does not match the head and its release.json");
         }
-        // Bifrost policy, not part of the statement: a principal who lost the stream stops the next birth.
-        ActivationPolicy policy = ActivationPolicy.load(registryDir);
+        return new Head(version, by, approved, signed, expires);
+    }
+
+    /** Bifrost policy, not part of the statement: whether both principals still may sign for the stream. */
+    static void granted(RegistryReads reads, Path registryDir, String stream, String by, String approved)
+            throws ProvenanceException {
+        ActivationPolicy policy = ActivationPolicy.load(reads, registryDir);
         if (policy.grant(by, "publish", TARGET, KIND, stream) == null) {
             throw refuse("head", "policy does not grant '" + by + "' publish on " + KIND + " " + stream);
         }
         if (policy.grant(approved, "approve", TARGET, KIND, stream) == null) {
             throw refuse("head", "policy does not grant '" + approved + "' approve on " + KIND + " " + stream);
         }
-        if (signed.isAfter(now.plus(CLOCK_SKEW))) {
-            throw refuse("head", "signedAt " + signed + " is more than 24 h after this clock (" + now + ")");
+    }
+
+    static void holds(Head h, Instant now) throws HeadProofExpiredException {
+        if (h.signedAt().isAfter(now.plus(CLOCK_SKEW))) {
+            throw new HeadProofExpiredException("head attestation refused: signedAt " + h.signedAt()
+                    + " is more than 24 h after this clock (" + now + ")", true);
         }
-        if (!now.isBefore(expires)) {
-            throw refuse("head", "expired at " + expires);
+        if (!now.isBefore(h.expires())) {
+            throw new HeadProofExpiredException("head attestation refused: expired at " + h.expires(), false);
         }
-        return new Head(version, by, approved, expires);
     }
 
     /**
      * The statement, once both principals verify with two different registered keys. The principals come
      * from the release or the unverified payload only to pick the keys.
      */
-    private static JsonNode signedByBoth(Path registryDir, byte[] envelope, String first, String second,
+    private static JsonNode signedByBoth(RegistryReads reads, Path registryDir, byte[] envelope, String first, String second,
             String what) throws ProvenanceException {
         if (first.isBlank() || second.isBlank()) {
             throw refuse(what, "names no two principals");
@@ -162,7 +181,7 @@ final class MappingAttestation {
         byte[] pae = PublisherAttestation.pae(IN_TOTO, body);
         List<PublicKey> used = new ArrayList<>();
         for (String principal : List.of(first, second)) {
-            List<PublicKey> keys = PublisherAttestation.keysFor(registryDir, principal);
+            List<PublicKey> keys = PublisherAttestation.keysFor(reads, registryDir, principal);
             PublicKey key = null;
             for (JsonNode s : env.path("signatures")) {
                 byte[] sig = s.path("sig").isTextual() ? PublisherAttestation.base64(s.path("sig").asText()) : null;

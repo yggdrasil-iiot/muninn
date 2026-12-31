@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static yggdrasil.muninn.RegistryWatchTest.watch;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -73,6 +74,13 @@ class EdgeSessionTest {
 
     static class Recording implements EdgeSession.Transport {
         final List<Call> calls = new ArrayList<>();
+        /** Runs once the first connection stands. */
+        Runnable connected = () -> { };
+        /** Runs at the first NDEATH. */
+        Runnable died = () -> { };
+        boolean failDeath;
+        /** Guarded by calls. */
+        int births;
 
         private static SparkplugBPayload decode(byte[] b) throws Exception {
             return new SparkplugBPayloadDecoder().buildFromByteArray(b, null);
@@ -86,11 +94,25 @@ class EdgeSessionTest {
         @Override
         public void subscribe(String topicFilter) {
             calls.add(new Call("subscribe", topicFilter, null, 1));
+            Runnable r = connected;
+            connected = () -> { };
+            r.run();
         }
 
         @Override
         public void publish(String topic, byte[] payload, int qos) throws Exception {
             calls.add(new Call("publish", topic, decode(payload), qos));
+            synchronized (calls) {
+                births += topic.contains("/NBIRTH/") ? 1 : 0;
+            }
+            if (topic.contains("/NDEATH/")) {
+                Runnable r = died;
+                died = () -> { };
+                r.run();
+                if (failDeath) {
+                    throw new java.io.IOException("connection reset");
+                }
+            }
         }
 
         @Override
@@ -114,7 +136,7 @@ class EdgeSessionTest {
             new SampledMember("Rpm", MetricDataType.Double, 1535.0, 0L, null, null),
             new SampledMember("Running", MetricDataType.Boolean, true, 0L, null, null));
 
-    private int verifications;
+    private volatile int verifications;
 
     private EdgeSession.Verifier verifier(String device) {
         return () -> {
@@ -123,8 +145,16 @@ class EdgeSessionTest {
         };
     }
 
-    private EdgeSession session(Recording t, String device, String host) {
-        return new EdgeSession(t, verifier(device), () -> SAMPLE, "g", "e", host, SessionNumbers.inMemory(false));
+    /** What the loop does when the registry answers. */
+    private static void awaitBirth(EdgeSession s) throws Exception {
+        for (long end = System.nanoTime() + 5_000_000_000L; !s.born(); Thread.sleep(1)) {
+            assertTrue(System.nanoTime() < end, "no birth");
+            assertTrue(s.handle(new EdgeSession.RegistryNews()));
+        }
+    }
+
+    private EdgeSession session(Recording t, String device, String host) throws Exception {
+        return new EdgeSession(t, watch(verifier(device)), () -> SAMPLE, "g", "e", host, SessionNumbers.inMemory(false));
     }
 
     @Test
@@ -176,15 +206,16 @@ class EdgeSessionTest {
     }
 
     @Test
-    void rebirthReverifiesAndRestartsSeqWithSameBdSeq() throws Exception {
+    void rebirthUsesTheLastVerifiedInputsAndRestartsSeqWithSameBdSeq() throws Exception {
         Recording t = new Recording();
         EdgeSession s = session(t, "site:line", null);
         s.connect();
-        s.birth();
+        awaitBirth(s);
         s.data();
+        assertEquals(2, verifications, "at the start and on the new connection");
         assertTrue(s.handle(new EdgeSession.Rebirth()));
 
-        assertEquals(2, verifications);
+        assertEquals(2, verifications, "a Rebirth does not wait for one more");
         assertEquals(2, t.published("NBIRTH").size());
         Call again = t.published("NBIRTH").get(1);
         assertEquals(0L, again.seq());
@@ -194,33 +225,128 @@ class EdgeSessionTest {
     }
 
     @Test
-    void rebirthWhoseDefinitionNoLongerVerifiesEndsWithNdeath() throws Exception {
+    void inputsThatNoLongerVerifyEndTheSessionWithNdeath() throws Exception {
         Recording t = new Recording();
-        int[] n = {0};
-        EdgeSession s = new EdgeSession(t, () -> {
-            if (n[0]++ > 0) {
-                throw new ProvenanceException("provenance mismatch");
-            }
-            return new EdgeSession.Birth(def(), parsed(), null);
-        }, () -> SAMPLE, "g", "e", null, SessionNumbers.inMemory(false));
-        BlockingQueue<EdgeSession.Event> events = new LinkedBlockingQueue<>();
-        events.add(new EdgeSession.Rebirth());
+        EdgeSession s = new EdgeSession(t, failingAfterTheFirstBirth(t), () -> SAMPLE, "g", "e", null,
+                SessionNumbers.inMemory(false));
 
-        assertEquals(1, s.run(events, 60_000, 0));
-        assertEquals(1, t.published("NBIRTH").size());
+        assertEquals(1, s.run(new LinkedBlockingQueue<>(), 60_000, 0));
+        assertEquals(1, t.published("NBIRTH").size(), "one mismatch is not the end yet");
         assertEquals(1, t.published("NDEATH").size());
         assertEquals("disconnect", t.calls.get(t.calls.size() - 1).op());
     }
 
+    private RegistryWatch failingAfterTheFirstBirth(Recording t) throws Exception {
+        return new RegistryWatch(() -> {
+            synchronized (t.calls) {
+                if (t.births > 0) {
+                    throw new ProvenanceException("provenance mismatch");
+                }
+            }
+            return verifier(null).verify();
+        }, verifier(null).verify(), new RegistryWatch.Options(50, 5_000, 20, 3, 0));
+    }
+
+    /** Confirmed while the sample was read: its DATA stays here, and only the NDEATH follows. */
     @Test
-    void firstBirthThatDoesNotVerifyEndsWithNdeath() throws Exception {
+    void noDataLeavesOnceTheInputsAreRefused() throws Exception {
         Recording t = new Recording();
-        EdgeSession s = new EdgeSession(t, () -> {
-            throw new ProvenanceException("provenance mismatch");
-        }, () -> SAMPLE, "g", "e", null, SessionNumbers.inMemory(false));
+        RegistryWatch w = failingAfterTheFirstBirth(t);
+        EdgeSession s = new EdgeSession(t, w, () -> {
+            for (long end = System.nanoTime() + 5_000_000_000L; t.births > 0 && w.ended() == null
+                    && System.nanoTime() < end;) {
+                Thread.onSpinWait();
+            }
+            return SAMPLE;
+        }, "g", "e", null, SessionNumbers.inMemory(false));
         assertEquals(1, s.run(new LinkedBlockingQueue<>(), 1, 0));
+        assertTrue(t.published("NDATA").isEmpty());
+        assertEquals(1, t.published("NDEATH").size());
+    }
+
+    /** Confirmed while the birth reads its samples. */
+    @Test
+    void noBirthLeavesOnceTheInputsAreRefusedDuringItsRead() throws Exception {
+        Recording t = new Recording();
+        java.util.concurrent.atomic.AtomicBoolean gone = new java.util.concurrent.atomic.AtomicBoolean();
+        RegistryWatch w = new RegistryWatch(() -> {
+            if (gone.get()) {
+                throw new ProvenanceException("provenance mismatch");
+            }
+            return verifier("d").verify();
+        }, verifier("d").verify(), new RegistryWatch.Options(20, 5_000, 20, 3, 0));
+        EdgeSession s = new EdgeSession(t, w, () -> {
+            gone.set(true);
+            for (long end = System.nanoTime() + 5_000_000_000L; w.ended() == null && System.nanoTime() < end;) {
+                Thread.onSpinWait();
+            }
+            return SAMPLE;
+        }, "g", "e", null, SessionNumbers.inMemory(true));
+        assertEquals(1, s.run(new LinkedBlockingQueue<>(), 60_000, 0));
         assertTrue(t.published("NBIRTH").isEmpty());
         assertEquals(1, t.published("NDEATH").size());
+    }
+
+    /** The broker refuses the last message: the Will speaks for the node, and the exit code stays 1. */
+    @Test
+    void aRefusalStaysTheReasonWhenTheDisconnectFails() throws Exception {
+        Recording t = new Recording();
+        t.failDeath = true;
+        assertEquals(1, new EdgeSession(t, failingAfterTheFirstBirth(t), () -> SAMPLE, "g", "e", null,
+                SessionNumbers.inMemory(false)).run(new LinkedBlockingQueue<>(), 60_000, 0));
+    }
+
+    /** The end was decided while the node changed its connection for a host that went away. */
+    @Test
+    void theEndIsNotForgottenWithTheOldConnection() throws Exception {
+        Recording t = new Recording();
+        BlockingQueue<EdgeSession.Event> events = new LinkedBlockingQueue<>();
+        RegistryWatch w = failingAfterTheFirstBirth(t);
+        t.connected = () -> events.add(new EdgeSession.HostState(true, 100));
+        t.died = () -> {   // runs inside the change of the connection
+            for (long end = System.nanoTime() + 5_000_000_000L; w.ended() == null && System.nanoTime() < end;) {
+                Thread.onSpinWait();
+            }
+            t.connected = () -> events.add(new EdgeSession.HostState(true, 300));
+        };
+        EdgeSession s = new EdgeSession(t, w, () -> {
+            events.add(new EdgeSession.HostState(false, 200));
+            return SAMPLE;
+        }, "g", "e", "host", SessionNumbers.inMemory(false));
+        assertEquals(1, s.run(events, 1, 0));
+        assertEquals(1, t.published("NBIRTH").size(), "no birth from refused inputs");
+    }
+
+    @Test
+    void aRegistryThatCannotBeReadDoesNotStopARebirth() throws Exception {
+        Recording t = new Recording();
+        EdgeSession s = new EdgeSession(t, new RegistryWatch(() -> {
+            throw new RegistryUnreadableException("missing");
+        }, verifier(null).verify(), RegistryWatch.Options.of(0)), () -> SAMPLE, "g", "e", null,
+                SessionNumbers.inMemory(false));
+        s.connect();
+        awaitBirth(s);
+        assertTrue(s.handle(new EdgeSession.Rebirth()));
+        assertEquals(2, t.published("NBIRTH").size());
+        assertTrue(t.published("NDEATH").isEmpty());
+    }
+
+    /** SB7: requested during a read, that read is not sent; two requests get one birth. */
+    @Test
+    void noDataLeavesBetweenARebirthRequestAndItsBirth() throws Exception {
+        Recording t = new Recording();
+        BlockingQueue<EdgeSession.Event> events = new LinkedBlockingQueue<>();
+        AtomicInteger reads = new AtomicInteger();
+        EdgeSession s = new EdgeSession(t, watch(verifier(null)), () -> {
+            if (reads.incrementAndGet() == 3) {
+                events.add(new EdgeSession.Rebirth());
+                events.add(new EdgeSession.Rebirth());
+            }
+            return SAMPLE;
+        }, "g", "e", null, SessionNumbers.inMemory(true));
+        assertEquals(0, s.run(events, 1, 4));
+        assertEquals(List.of("NBIRTH", "NDATA", "NDATA", "NBIRTH", "NDATA", "NDATA", "NDEATH"),
+                t.calls.stream().filter(c -> c.op().equals("publish")).map(c -> c.topic().split("/")[2]).toList());
     }
 
     @Test
@@ -229,8 +355,8 @@ class EdgeSessionTest {
         EdgeSession s = session(t, null, "host");
         s.connect();
         assertTrue(s.handle(new EdgeSession.Rebirth()));
+        assertTrue(s.handle(new EdgeSession.RegistryNews()));
         assertTrue(t.published("NBIRTH").isEmpty());
-        assertEquals(0, verifications);
     }
 
     @Test
@@ -246,7 +372,7 @@ class EdgeSessionTest {
     @Test
     void sessionStillDropsNonConformantMembers() throws Exception {
         Recording t = new Recording();
-        new EdgeSession(t, verifier(null), () -> List.of(
+        new EdgeSession(t, watch(verifier(null)), () -> List.of(
                 new SampledMember("Rpm", MetricDataType.String, "1535", 0L, null, null),
                 new SampledMember("Running", MetricDataType.Boolean, true, 0L, null, null)), "g", "e", null, SessionNumbers.inMemory(false))
                 .run(new LinkedBlockingQueue<>(), 1, 1);
@@ -262,7 +388,7 @@ class EdgeSessionTest {
         assertFalse(s.born());
 
         assertTrue(s.handle(new EdgeSession.HostState(true, 100)));
-        assertTrue(s.born());
+        awaitBirth(s);
         assertEquals(1, t.published("NBIRTH").size());
 
         // An offline older than the online it follows is stale: ignored.
@@ -280,7 +406,15 @@ class EdgeSessionTest {
         assertTrue(s.handle(new EdgeSession.HostState(true, 50)));
         assertFalse(s.born());
 
+        // SB22: a late offline does not lower the bar for an old online, and one before the birth counts too.
+        assertTrue(s.handle(new EdgeSession.HostState(false, 180)));
+        assertTrue(s.handle(new EdgeSession.HostState(false, 110)));
+        assertTrue(s.handle(new EdgeSession.HostState(true, 150)));
+        assertTrue(s.handle(new EdgeSession.RegistryNews()));
+        assertFalse(s.born());
+
         assertTrue(s.handle(new EdgeSession.HostState(true, 200)));
+        awaitBirth(s);
         assertEquals(1L, t.published("NBIRTH").get(1).metric(SparkplugCodec.BD_SEQ));
     }
 
@@ -333,7 +467,7 @@ class EdgeSessionTest {
     void lostConnectionWhileWaitingForTheHostEndsTheSession() throws Exception {
         Recording t = new Recording();
         BlockingQueue<EdgeSession.Event> events = new LinkedBlockingQueue<>();
-        events.add(new EdgeSession.ConnectionLost("reset"));
+        t.connected = () -> events.add(new EdgeSession.ConnectionLost("reset"));
         EdgeSession s = session(t, null, "host");
         IllegalStateException e = assertThrows(IllegalStateException.class, () -> s.run(events, 60_000, 0));
         assertTrue(e.getMessage().contains("reset"));
@@ -345,9 +479,13 @@ class EdgeSessionTest {
     void lostConnectionWhileBornEndsTheSessionWithoutNdeath() throws Exception {
         Recording t = new Recording();
         BlockingQueue<EdgeSession.Event> events = new LinkedBlockingQueue<>();
-        events.add(new EdgeSession.ConnectionLost("reset"));
-        EdgeSession s = session(t, null, null);
-        assertThrows(IllegalStateException.class, () -> s.run(events, 60_000, 0));
+        events.add(new EdgeSession.ConnectionLost("of an earlier connection"));
+        EdgeSession s = new EdgeSession(t, watch(verifier(null)), () -> {
+            events.add(new EdgeSession.ConnectionLost("reset"));
+            return SAMPLE;
+        }, "g", "e", null, SessionNumbers.inMemory(false));
+        IllegalStateException e = assertThrows(IllegalStateException.class, () -> s.run(events, 1, 0));
+        assertTrue(e.getMessage().contains("reset"));
         assertEquals(1, t.published("NBIRTH").size());
         assertTrue(t.published("NDEATH").isEmpty(), "the broker publishes the Will; the session sends none");
         assertFalse(s.born());
@@ -360,6 +498,7 @@ class EdgeSessionTest {
         s.connect();
         for (int i = 0; i < 256; i++) {
             s.handle(new EdgeSession.HostState(true, 2L * i));
+            awaitBirth(s);
             s.handle(new EdgeSession.HostState(false, 2L * i));
         }
         List<Call> connects = t.calls.stream().filter(c -> c.op().equals("connect")).toList();
@@ -401,7 +540,7 @@ class EdgeSessionTest {
     @Test
     void memberThatCannotBeReadAtBirthIsDeclaredInDbirthAsMissing() throws Exception {
         Recording t = new Recording();
-        new EdgeSession(t, verifier("site:line"), () -> List.of(
+        new EdgeSession(t, watch(verifier("site:line")), () -> List.of(
                 new SampledMember("Rpm", MetricDataType.Double, 1535.0, 0L, null, null),
                 // The DataType attribute could not be read: the DBIRTH declares the definition's type.
                 SampledMember.missing("Running", null, SampledMember.READ_FAILED, null, null, null)),
@@ -428,7 +567,7 @@ class EdgeSessionTest {
     @Test
     void missingMemberIsKeptInNdataWithoutADevice() throws Exception {
         Recording t = new Recording();
-        new EdgeSession(t, verifier(null), () -> List.of(
+        new EdgeSession(t, watch(verifier(null)), () -> List.of(
                 new SampledMember("Rpm", MetricDataType.Double, 1535.0, 0L, null, null),
                 SampledMember.missing("Running", MetricDataType.Boolean, SampledMember.VALUE_ABSENT,
                         0x80340000L, 1L, 2L)),
@@ -444,7 +583,7 @@ class EdgeSessionTest {
     @Test
     void missingMemberTheDefinitionDoesNotDeclareIsStillDropped() throws Exception {
         Recording t = new Recording();
-        new EdgeSession(t, verifier("site:line"), () -> List.of(
+        new EdgeSession(t, watch(verifier("site:line")), () -> List.of(
                 new SampledMember("Rpm", MetricDataType.Double, 1535.0, 0L, null, null),
                 SampledMember.missing("Ghost", null, SampledMember.READ_FAILED, null, null, null),
                 SampledMember.missing("Running", MetricDataType.String, SampledMember.TYPE_MISMATCH, 0L, null, null)),
@@ -461,7 +600,7 @@ class EdgeSessionTest {
     void onlyABirthWithANumberWaitsForTheFirstRead() throws Exception {
         for (boolean births : new boolean[] {false, true}) {
             Recording t = new Recording();
-            EdgeSession s = new EdgeSession(t, verifier("site:line"), () -> {
+            EdgeSession s = new EdgeSession(t, watch(verifier("site:line")), () -> {
                 throw new java.io.IOException("no read");
             }, "g", "e", null, SessionNumbers.inMemory(births));
             s.connect();
@@ -473,7 +612,7 @@ class EdgeSessionTest {
     @Test
     void aBirthWaitsForATimeOfItsOwn() throws Exception {
         Recording t = new Recording();
-        EdgeSession s = new EdgeSession(t, verifier(null), () -> SAMPLE, "g", "e", null, SessionNumbers.inMemory(true));
+        EdgeSession s = new EdgeSession(t, watch(verifier(null)), () -> SAMPLE, "g", "e", null, SessionNumbers.inMemory(true));
         java.util.Iterator<Long> ticks = List.of(1000L, 1000L, 1000L, 1007L).iterator();
         s.clock = new BirthClock(ticks::next);
         s.connect();
@@ -487,7 +626,7 @@ class EdgeSessionTest {
     @Test
     void anEmptyReadStillGivesAnNdataWithoutNumbers() throws Exception {
         Recording t = new Recording();
-        new EdgeSession(t, verifier(null), List::of, "g", "e", null, SessionNumbers.inMemory(false))
+        new EdgeSession(t, watch(verifier(null)), List::of, "g", "e", null, SessionNumbers.inMemory(false))
                 .run(new LinkedBlockingQueue<>(), 1, 2);
         assertEquals(2, t.published("NDATA").size());
     }
@@ -506,7 +645,7 @@ class EdgeSessionTest {
                 super.connect(willTopic, will);
             }
         };
-        EdgeSession s = new EdgeSession(t, verifier(null), () -> SAMPLE, "g", "e", null, numbers);
+        EdgeSession s = new EdgeSession(t, watch(verifier(null)), () -> SAMPLE, "g", "e", null, numbers);
         assertThrows(EdgeSession.NotSent.class, s::connect);
         s.connect();
         assertEquals(0, s.bdSeq());
@@ -517,9 +656,9 @@ class EdgeSessionTest {
         for (String device : new String[] {null, "site:line"}) {
             Recording t = new Recording();
             SessionNumbers numbers = SessionNumbers.inMemory(true);
-            EdgeSession s = new EdgeSession(t, verifier(device), () -> SAMPLE, "g", "e", null, numbers);
+            EdgeSession s = new EdgeSession(t, watch(verifier(device)), () -> SAMPLE, "g", "e", null, numbers);
             s.connect();
-            assertTrue(s.birth());
+            awaitBirth(s);
             s.data();
             assertTrue(s.handle(new EdgeSession.Rebirth()));
             s.data();
@@ -543,19 +682,13 @@ class EdgeSessionTest {
     @Test
     void withBirthNumbersNoMessageGoesOutWithoutAMetric() throws Exception {
         Recording node = new Recording();
-        assertEquals(0, new EdgeSession(node, verifier(null), List::of, "g", "e", null, SessionNumbers.inMemory(true))
+        assertEquals(0, new EdgeSession(node, watch(verifier(null)), List::of, "g", "e", null, SessionNumbers.inMemory(true))
                 .run(new LinkedBlockingQueue<>(), 1, 2));
         assertEquals(List.of(), node.published("NDATA"));
 
         Recording device = new Recording();
-        assertThrows(IllegalStateException.class, () -> new EdgeSession(device, verifier("site:line"), List::of, "g", "e",
+        assertThrows(IllegalStateException.class, () -> new EdgeSession(device, watch(verifier("site:line")), List::of, "g", "e",
                 null, SessionNumbers.inMemory(true)).run(new LinkedBlockingQueue<>(), 1, 2));
         assertEquals(List.of(), device.published("NBIRTH"), "an NBIRTH whose DBIRTH cannot follow is not sent");
-
-        Recording empty = new Recording();
-        assertEquals(1, new EdgeSession(empty, () -> new EdgeSession.Birth(def(),
-                new UdtDefinition("T", "1", List.of(), List.of(), null), null), () -> SAMPLE, "g", "e", null,
-                SessionNumbers.inMemory(true)).run(new LinkedBlockingQueue<>(), 1, 2));
-        assertEquals(List.of(), empty.published("NBIRTH"));
     }
 }

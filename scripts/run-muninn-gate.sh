@@ -59,10 +59,11 @@
 #            1..N, then NDEATH bdSeq 0 and exit 0.
 #   REBIRTH: an NCMD Node Control/Rebirth -> a second NBIRTH seq 0 with the same bdSeq, data seq
 #            restarts.
-#   REBIRTH-TAMPER: the registry changes under a live session -> the rebirth is refused, NDEATH,
-#            exit 1, no second NBIRTH.
-#   REBIRTH-REVOKED: the grant removed under a live signed session -> the rebirth is refused, NDEATH,
-#            exit 1, no second NBIRTH.
+#   REBIRTH-TAMPER: the registry changes under a live session -> a rebirth uses the last verified
+#            bytes; three mismatches later NDEATH, exit 1.
+#   REBIRTH-REVOKED: the grant removed under a live signed session -> three mismatches, NDEATH, exit 1.
+#   REGISTRY-AWAY: the registry is gone under a live session -> alarm, a rebirth still works, data
+#            goes on; back again -> verified.
 #   RESTART: started again with the numbers of the killed session -> bdSeq 1, also with --birth-number.
 #   WILL   : the session process is killed -> the broker delivers its Will NDEATH bdSeq 0.
 #   HOST   : --primary-host -> no birth until STATE online; an older offline is ignored; offline ->
@@ -130,9 +131,9 @@ ALL_CASES=(
   M2-02/trust-head-n-1 M2-02/trust-head-n
   M2-02/floor-refuses-n-1 M2-02/floor-refuses-other-body-n M2-02/floor-accepts-n
   M2-02/no-floor-n-1 M2-02/no-floor-other-body-n
-  SESSION REBIRTH REBIRTH-TAMPER REBIRTH-REVOKED
+  SESSION REBIRTH REBIRTH-TAMPER REBIRTH-REVOKED REGISTRY-AWAY
   M2-03/refused-revoked-start M2-03/refused-rollback-start M2-03/restored-session
-  WILL HOST BROKER-LOSS
+  WILL RESTART HOST BROKER-LOSS
 )
 
 PY=""
@@ -876,7 +877,7 @@ kill_by_mainclass "$MUNINN_JAR_WIN observe"
 pass "NBIRTH seq 0 bdSeq 0 byte-identical; NDATA seq 1..4; NDEATH bdSeq 0; exit 0"
 
 # ---------------------------------------------------------------------------
-case_start REBIRTH "NCMD rebirth -> verified again, NBIRTH seq 0 with the same bdSeq"
+case_start REBIRTH "NCMD rebirth -> NBIRTH seq 0 with the same bdSeq, from the last verified definition"
 start_session_observer rebirth
 session_feed "$REGISTRY_WIN" --session 300 --max-cycles 15
 wait_log "^\[OBSERVE\] NDATA seq=2$" "rebirth: session never reached NDATA seq=2"
@@ -892,7 +893,20 @@ kill_by_mainclass "$MUNINN_JAR_WIN observe"
 pass "second NBIRTH seq 0 bdSeq 0 byte-identical; data seq restarted"
 
 # ---------------------------------------------------------------------------
-case_start REBIRTH-TAMPER "registry changed under a live session -> rebirth refused, NDEATH, exit 1"
+# SB8: Muninn verifies again on its own every 60 s, and only a third mismatch in a row, 5 s apart, ends the session.
+wait_end() {  # $1=what; the session must end with 1 within 90 s, and not before a second mismatch
+  local t=0
+  while kill -0 "$FEED_JOB" 2>/dev/null; do
+    sleep 0.5; t=$((t + 1)); [ "$t" -lt 180 ] || fail "$1: the session did not end within 90 s"
+  done
+  set +e; wait "$FEED_JOB"; code=$?; set -e
+  [ "$code" -eq 1 ] || fail "$1: session returned $code — expected 1"
+  grep -q "does not match (1 of 3" "$WORK/out/feed.log" || fail "$1: no alarm at the first mismatch"
+  grep -q "does not match (2 of 3" "$WORK/out/feed.log" || fail "$1: ended without a second look"
+  wait_log "^\[OBSERVE\] NDEATH bdSeq=0$" "$1: no NDEATH at the end"
+}
+
+case_start REBIRTH-TAMPER "registry changed under a live session -> a rebirth uses the last verified bytes; three mismatches later NDEATH, exit 1"
 rm -rf "$WORK/registry-live"
 cp -r "$WORK/registry" "$WORK/registry-live"
 start_session_observer rebirth-tamper
@@ -900,24 +914,23 @@ session_feed "$(cygpath -m "$(pwd)/$WORK/registry-live")" --session 300
 wait_log "^\[OBSERVE\] NDATA seq=2$" "rebirth-tamper: session never reached NDATA seq=2"
 printf 'X' >> "$WORK/registry-live/recipe/$REF/$VERSION/recipe-setpoints.yaml"
 host rebirth "$GROUP" "$EDGE"
-wait_log "^\[OBSERVE\] NDEATH bdSeq=0$" "rebirth-tamper: no NDEATH after the refused rebirth"
-set +e; wait "$FEED_JOB"; code=$?; set -e
-[ "$code" -eq 1 ] || fail "rebirth-tamper: session returned $code — expected 1"
-[ "$(count_log '^\[OBSERVE\] NBIRTH')" -eq 1 ] || fail "rebirth-tamper: a second NBIRTH was published"
+wait_end rebirth-tamper
+[ "$(count_log '^\[OBSERVE\] NBIRTH')" -eq 2 ] || fail "rebirth-tamper: expected the first NBIRTH and one for the request"
+cmp -s "$WORK/out/birth-rebirth-tamper.bin" "$CANON" || fail "rebirth-tamper: the second NBIRTH does not carry the verified bytes"
 grep -q "\[MUNINN\] refuse: provenance mismatch" "$WORK/out/feed.log" || fail "rebirth-tamper: no provenance mismatch refusal logged"
 kill_by_mainclass "$MUNINN_JAR_WIN observe"
-pass "rebirth refused (provenance mismatch), NDEATH bdSeq 0, exit 1, one NBIRTH"
+pass "second NBIRTH with the verified bytes; three mismatches, NDEATH bdSeq 0, exit 1"
 
 # ---------------------------------------------------------------------------
-# Muninn checks the publisher's grant when it verifies a recipe: at start and at every rebirth (M2, the
-# revocation table). Removing the grant refuses the next rebirth and the next start; restoring it lets a
+# Muninn checks the publisher's grant when it verifies a recipe: at start, on a new connection and every 60 s (M2,
+# the revocation table). Removing the grant ends the session and refuses the next start; restoring it lets a
 # new session birth.
 # The revoked policy is Bifrost's revoked-udt one: muninn positive's without the b2-publish-udt rule.
 cp "$POLICY" "$WORK/policy-granted.json"
 cp "$B2M/revoked-udt/registry/identity/activation-policy.json" "$WORK/policy-revoked.json"
 REVOKED_RE="attestation refused: policy does not grant '$B2_PUBLISHER' publish on recipe-setpoints $REF"
 
-case_start REBIRTH-REVOKED "publish grant removed under a live signed session -> rebirth refused, NDEATH, exit 1"
+case_start REBIRTH-REVOKED "publish grant removed under a live signed session -> three mismatches, NDEATH, exit 1"
 signed_session() {  # $@=extra flags; signed recipe, no allow flag; runs in the background, sets FEED_JOB
   session_store
   java -jar "$MUNINN_JAR_WIN" feed "$SREG_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
@@ -929,15 +942,42 @@ signed_session --session 300
 wait_log "^\[OBSERVE\] NDATA seq=2$" "rebirth-revoked: session never reached NDATA seq=2"
 cp "$WORK/policy-revoked.json" "$POLICY"
 case_inputs "$POLICY"
-host rebirth "$GROUP" "$EDGE"
-wait_log "^\[OBSERVE\] NDEATH bdSeq=0$" "rebirth-revoked: no NDEATH after the refused rebirth"
-set +e; wait "$FEED_JOB"; code=$?; set -e
-[ "$code" -eq 1 ] || fail "rebirth-revoked: session returned $code — expected 1"
+wait_end rebirth-revoked
 [ "$(count_log '^\[OBSERVE\] NBIRTH')" -eq 1 ] || fail "rebirth-revoked: a second NBIRTH was published"
 grep -Eq "\[MUNINN\] refuse: $REVOKED_RE" "$WORK/out/feed.log" || fail "rebirth-revoked: refusal reason is not the missing grant"
 cp "$WORK/out/feed.log" "$WORK/out/rebirth-revoked-feed.log"
 kill_by_mainclass "$MUNINN_JAR_WIN observe"
-pass "rebirth refused (grant missing), NDEATH, exit 1, one NBIRTH"
+pass "three mismatches (grant missing), NDEATH, exit 1, one NBIRTH"
+
+# ---------------------------------------------------------------------------
+case_start REGISTRY-AWAY "registry gone under a live session -> alarm, a rebirth still works, data goes on; back again -> verified"
+rm -rf "$WORK/registry-live" "$WORK/registry-away"
+cp -r "$WORK/registry" "$WORK/registry-live"
+start_session_observer registry-away
+session_feed "$(cygpath -m "$(pwd)/$WORK/registry-live")" --session 300
+wait_log "^\[OBSERVE\] NDATA seq=2$" "registry-away: session never reached NDATA seq=2"
+mv "$WORK/registry-live" "$WORK/registry-away"
+t=0; until grep -q "ALARM: registry cannot be read" "$WORK/out/feed.log"; do
+  sleep 0.5; t=$((t + 1)); [ "$t" -lt 180 ] || fail "registry-away: no alarm within 90 s"
+done
+host rebirth "$GROUP" "$EDGE"
+t=0; until [ "$(count_log '^\[OBSERVE\] NBIRTH seq=0 bdSeq=0$')" -eq 2 ]; do
+  sleep 0.5; t=$((t + 1)); [ "$t" -lt 40 ] || fail "registry-away: no NBIRTH for the request"
+done
+cmp -s "$WORK/out/birth-registry-away.bin" "$CANON" || fail "registry-away: the NBIRTH does not carry the verified bytes"
+before="$(count_log '^\[OBSERVE\] NDATA')"
+t=0; until [ "$(count_log '^\[OBSERVE\] NDATA')" -ge $((before + 3)) ]; do
+  sleep 0.5; t=$((t + 1)); [ "$t" -lt 40 ] || fail "registry-away: no data while the registry was away"
+done
+mv "$WORK/registry-away" "$WORK/registry-live"
+t=0; until grep -q "registry verified again" "$WORK/out/feed.log"; do
+  sleep 0.5; t=$((t + 1)); [ "$t" -lt 180 ] || fail "registry-away: not verified again within 90 s"
+done
+kill -0 "$FEED_JOB" 2>/dev/null || fail "registry-away: the session ended"
+kill_by_mainclass "$MUNINN_JAR_WIN feed"
+set +e; wait "$FEED_JOB"; set -e
+kill_by_mainclass "$MUNINN_JAR_WIN observe"
+pass "alarm, second NBIRTH with the verified bytes, data went on, verified again"
 
 # ---------------------------------------------------------------------------
 # M2-03: one observer from the first refused start to the end of the restored session. Nothing may be

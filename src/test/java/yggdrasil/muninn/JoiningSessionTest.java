@@ -37,6 +37,7 @@ class JoiningSessionTest {
     private final QWireEventCasesTest contract = new QWireEventCasesTest();
     private final AtomicInteger openedStored = new AtomicInteger();
     private Running running;
+    private volatile boolean refuse;
 
     private final class Running {
         final JoiningQueue queue;
@@ -52,8 +53,13 @@ class JoiningSessionTest {
             queue = new JoiningQueue(capacity);
             EdgeSession.Birth birth = new EdgeSession.Birth(definition, DefinitionJson.fromBytes(definition), "d");
             SampleStore store = SampleStore.open(dir, "g", "e", "d", storeLimit, 1_000_000_000L);
-            session = new ReconnectSession(broker, () -> birth, new JoiningRecords(config(options), queue), "g", "e",
-                    birth, store, SessionNumbers.inMemory(true),
+            session = new ReconnectSession(broker, new RegistryWatch(() -> {
+                if (refuse) {
+                    throw new ProvenanceException("grant is gone");
+                }
+                return birth;
+            }, birth, new RegistryWatch.Options(20, 5_000, 20, 3, 0)), new JoiningRecords(config(options), queue), "g", "e",
+                    store, SessionNumbers.inMemory(true),
                     new ReconnectSession.Options(10, 0, "host", 60_000, 100, 300, 20, 80, 60_000, 200));
             thread = new Thread(() -> {
                 try (store) {
@@ -156,6 +162,30 @@ class JoiningSessionTest {
         assertEquals(List.of("opened", "result R1", "result R1", "rejected unsupported-classification",
                 "lost queue-overflow", "result R2"), sent());
         assertEquals(1, openedStored.get());
+    }
+
+    /** SB8: a refusal ends the sending first; what has arrived is stored for the next start. */
+    @Test
+    void aRefusalStoresWhatArrivedAndSendsNothingMore() throws Exception {
+        running = new Running("", 100, 10_000_000).start();
+        running.opened();
+        awaitRecords(1);
+        int sent;
+        synchronized (broker) {   // the session cannot publish while this is held
+            running.arrives(result("R1"));
+            running.arrives(result("R2"));
+            refuse = true;
+            Thread.sleep(300);
+            sent = broker.of("DDATA").size();
+        }
+        running.thread.join(10_000);
+        assertEquals(1, running.end.get());
+        // One publish may have been waiting for the broker when the refusal came.
+        assertTrue(broker.of("DDATA").size() <= sent + 1, "sent after the refusal: " + broker.of("DDATA").size());
+        assertEquals("NDEATH", broker.got.get(broker.got.size() - 1).type());
+        try (SampleStore s = SampleStore.open(dir, "g", "e", "d", 10_000_000, 1_000_000_000L)) {
+            assertEquals(3, s.entries().size());
+        }
     }
 
     @Test

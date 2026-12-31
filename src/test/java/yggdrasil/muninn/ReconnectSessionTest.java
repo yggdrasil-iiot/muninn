@@ -57,10 +57,14 @@ class ReconnectSessionTest {
         boolean swallow;
         /** How many DDATA {@link #swallow} took. */
         int swallowed;
+        /** The highest number among them; the last one may be an older sample, sent again. */
+        long highestSwallowed = -1;
         /** The next publish of a DDATA fails. */
         boolean failPublish;
         /** The connection breaks on an NDEATH. */
         boolean failDeath;
+        /** Runs once, after a DBIRTH was published. */
+        Runnable dbirth = () -> { };
         /** STATE retained on the broker, or null. */
         Boolean host = true;
         LinkImpl current;
@@ -119,7 +123,11 @@ class ReconnectSessionTest {
                         throw new IOException("timed out");
                     }
                     if (swallow) {
-                        swallowed += type.equals("DDATA") ? 1 : 0;
+                        if (type.equals("DDATA")) {
+                            swallowed++;
+                            highestSwallowed = Math.max(highestSwallowed, (Long) decode(payload).getMetrics().get(0)
+                                    .getProperties().getPropertyValue("sample_seq").getValue());
+                        }
                         return;
                     }
                     SparkplugBPayload p = decode(payload);
@@ -131,6 +139,11 @@ class ReconnectSessionTest {
                             Boolean.TRUE.equals(m.isHistorical()), m.getValue(), Boolean.TRUE.equals(m.isNull()),
                             p.getTimestamp().getTime()));
                     raw.add(payload);
+                    if (type.equals("DBIRTH")) {
+                        Runnable r = dbirth;
+                        dbirth = () -> { };
+                        r.run();
+                    }
                 }
             }
 
@@ -175,6 +188,11 @@ class ReconnectSessionTest {
             return n.isEmpty() ? -1 : n.last();
         }
 
+        /** How far the swallowed samples are ahead of what arrived. */
+        synchronized long lost(String stream) {
+            return highestSwallowed - max(stream);
+        }
+
         synchronized void set(Runnable r) {
             r.run();
         }
@@ -202,12 +220,19 @@ class ReconnectSessionTest {
     private volatile boolean plantDown;
     private volatile long readDelayMs;
     private volatile String verifiedDevice = "d";
-    private int reads;
+    private volatile int reads;
+    private volatile int readsBegun;
+    /** While set, a read waits for it; {@link #readHeld} says that one does. */
+    private volatile java.util.concurrent.CountDownLatch readGate;
+    private volatile boolean readHeld;
+    private volatile int verified;
     private volatile boolean emptyRead;
     /** Whether the sessions number their births. */
     private boolean births = true;
     private BirthClock clock;
     private long firstWaitMs = 20;
+    private long verifyEveryMs = 60_000;
+    private long recheckMs = 20;
     private final List<Running> started = new ArrayList<>();
 
     private final EdgeSession.Verifier verifier = () -> {
@@ -216,6 +241,7 @@ class ReconnectSessionTest {
         }
         try {
             byte[] d = definition;
+            verified++;
             return new EdgeSession.Birth(d, DefinitionJson.fromBytes(d), verifiedDevice);
         } catch (Exception e) {
             throw new ProvenanceException("parse", e);
@@ -225,6 +251,12 @@ class ReconnectSessionTest {
     private List<SampledMember> read() throws Exception {
         if (plantDown) {
             throw new IOException("opc ua server away");
+        }
+        readsBegun++;
+        java.util.concurrent.CountDownLatch gate = readGate;
+        if (gate != null) {
+            readHeld = true;
+            gate.await();
         }
         Thread.sleep(readDelayMs);
         if (emptyRead) {
@@ -245,8 +277,9 @@ class ReconnectSessionTest {
             store = stored ? SampleStore.open(dir, "g", "e", "d", 10_000_000, 1_000_000_000L) : null;
             numbers = stored ? SessionNumbers.open(dir.resolve("session"), "g", "e", births, -1)
                     : SessionNumbers.inMemory(births);
-            session = new ReconnectSession(broker, verifier, ReconnectSessionTest.this::read, "g", "e",
-                    verifier.verify(), store, numbers,
+            session = new ReconnectSession(broker, new RegistryWatch(verifier, verifier.verify(),
+                    new RegistryWatch.Options(verifyEveryMs, 5_000, recheckMs, 3, 0)), ReconnectSessionTest.this::read,
+                    "g", "e", store, numbers,
                     new ReconnectSession.Options(10, 0, "host", marginMs, batch, retryMs, firstWaitMs, 4 * firstWaitMs, 60_000,
                             200));
             if (clock != null) {
@@ -449,30 +482,55 @@ class ReconnectSessionTest {
         noConflict();
     }
 
-    @Test
-    void aBreakFoundOutLateStillCountsFromWhenItHappened() throws Exception {
-        Running r = new Running(true, 100, 0, 5);
-        await("live data", () -> broker.max(r.stream()) >= 5);
-        broker.set(() -> broker.swallow = true);
-        Thread.sleep(60);
-        readDelayMs = 500;          // the loop sits in a read, several margins long, when the break comes in
-        Thread.sleep(30);
+    /** The link has been dead for longer than the margin when the loop, held in a read, gets to publish again. */
+    private void breaksBehind(Running r) throws Exception {
+        Thread.sleep(700);
         broker.drop();
-        readDelayMs = 0;
-        broker.set(() -> {
+        long lost;
+        synchronized (broker) {
+            lost = broker.highestSwallowed;
             broker.swallow = false;
             broker.up = true;
-        });
+        }
+        assertTrue(lost > broker.max(r.stream()));
+        releaseRead();
+        await("a number after " + lost, () -> broker.max(r.stream()) > lost);
         awaitNoHole(r);
         noConflict();
     }
 
     @Test
+    void aBreakFoundOutLateStillCountsFromWhenItHappened() throws Exception {
+        Running r = new Running(true, 300, 0, 5);
+        await("live data", () -> broker.max(r.stream()) >= 5);
+        broker.set(() -> broker.swallow = true);
+        await("lost data", () -> broker.lost(r.stream()) >= 3);
+        holdRead();
+        breaksBehind(r);
+    }
+
+    @Test
+    void aBreakFoundOutByARebirthCountsFromWhenItHappened() throws Exception {
+        Running r = new Running(true, 300, 0, 5);
+        await("live data", () -> broker.max(r.stream()) >= 5);
+        broker.set(() -> broker.swallow = true);
+        await("lost data", () -> broker.lost(r.stream()) >= 3);
+        holdRead();
+        broker.set(() -> broker.current.events.accept(new EdgeSession.Rebirth()));
+        java.util.concurrent.CountDownLatch regular = readGate;
+        readHeld = false;
+        readGate = new java.util.concurrent.CountDownLatch(1);
+        regular.countDown();
+        await("the read of the birth", () -> readHeld);
+        breaksBehind(r);
+    }
+
+    @Test
     void anInstanceThatMovedToAnotherDeviceEndsTheSession() throws Exception {
+        verifyEveryMs = 50;
         Running r = new Running(true, 100, 0, 5);
         await("live data", () -> broker.max(r.stream()) >= 3);
         verifiedDevice = "other";
-        broker.current.events.accept(new EdgeSession.Rebirth());
         r.thread.join(5_000);
         assertEquals(1, r.end.get());
         assertEquals("NDEATH", broker.got.get(broker.got.size() - 1).type());
@@ -530,14 +588,6 @@ class ReconnectSessionTest {
         assertEquals(0, broker.of("NBIRTH").size());
         emptyRead = false;
         await("birth", () -> !broker.of("DBIRTH").isEmpty());
-
-        definition = new String(def("1.0.0"), StandardCharsets.UTF_8).replaceFirst("\\[\\{.*?\\}\\]", "[]")
-                .getBytes(StandardCharsets.UTF_8);
-        int before = broker.of("NBIRTH").size();
-        broker.set(() -> broker.current.events.accept(new EdgeSession.Rebirth()));
-        started.get(0).thread.join(10_000);
-        assertEquals(1, started.get(0).end.get());
-        assertEquals(before, broker.of("NBIRTH").size());
     }
 
     /** SB9 counts CONNECT packets: a refused one takes a bdSeq, an attempt that reached no broker does not. */
@@ -558,7 +608,7 @@ class ReconnectSessionTest {
         broker.up = false;
         broker.unreachable = true;
         SessionNumbers numbers = SessionNumbers.inMemory(true);
-        new ReconnectSession(broker, verifier, this::read, "g", "e", verifier.verify(), null, numbers,
+        new ReconnectSession(broker, RegistryWatchTest.watch(verifier), this::read, "g", "e", null, numbers,
                 new ReconnectSession.Options(10, 1, "host", 0, 50, 0, 20, 80, 60_000, 200)).run();
         assertEquals(1, broker.connects);
         assertEquals(0, numbers.nextBdSeq());
@@ -659,13 +709,303 @@ class ReconnectSessionTest {
 
     @Test
     void aDefinitionThatNoLongerVerifiesEndsTheSession() throws Exception {
+        verifyEveryMs = 50;
         Running r = new Running(true, 200, 0, 50);
         await("live data", () -> broker.max(r.stream()) >= 3);
         valid = false;
-        broker.current.events.accept(new EdgeSession.Rebirth());
         r.thread.join(5_000);
         assertEquals(1, r.end.get());
         assertEquals("NDEATH", broker.got.get(broker.got.size() - 1).type());
+    }
+
+    @Test
+    void itEndsWithoutAConnectionToo() throws Exception {
+        verifyEveryMs = 50;
+        Running r = new Running(true, 200, 0, 50);
+        await("live data", () -> broker.max(r.stream()) >= 3);
+        broker.drop();
+        valid = false;
+        r.thread.join(5_000);
+        assertEquals(1, r.end.get());
+        assertEquals(0, broker.of("NDEATH").size(), "the broker has the Will");
+    }
+
+    /** SB7, with and without a store: asked for during a read, that sample goes out after the birth, as an old one. */
+    @Test
+    void nothingIsSentBetweenARebirthRequestAndItsBirth() throws Exception {
+        for (boolean stored : new boolean[] {true, false}) {
+            Running r = new Running(stored, 5_000, 0, 50);
+            await("live data", () -> broker.max(r.stream()) >= 3);
+            int births = broker.of("NBIRTH").size();
+            holdRead();
+            long held;
+            int from;
+            synchronized (broker) {
+                held = broker.max(r.stream()) + 1;
+                from = broker.got.size();
+                broker.current.events.accept(new EdgeSession.Rebirth());
+                broker.current.events.accept(new EdgeSession.Rebirth());
+            }
+            releaseRead();
+            await("the held sample", () -> broker.of("DDATA").stream().anyMatch(g -> g.number() == held
+                    && g.stream().equals(r.stream()) && g.replay()));
+            synchronized (broker) {
+                assertEquals(List.of("NBIRTH", "DBIRTH"),
+                        broker.got.subList(from, broker.got.size()).stream().limit(2).map(Got::type).toList());
+            }
+            await("no number left out", () -> {
+                TreeSet<Long> sent = broker.numbers(r.stream());   // without a store the first one may be after 0
+                return sent.size() == sent.last() - sent.first() + 1;
+            });
+            assertEquals(births + 1, broker.of("NBIRTH").size(), "two waiting requests, one birth");
+            r.stop();
+        }
+    }
+
+    /** SB7: the second request arrives during the first birth, so what the first one held back waits for both. */
+    @Test
+    void aHeldSampleWaitsForTheLastBirthThatWasAskedFor() throws Exception {
+        Running r = new Running(false, 5_000, 0, 50);
+        await("live data", () -> broker.max(r.stream()) >= 0);
+        holdRead();
+        int from;
+        synchronized (broker) {
+            from = broker.got.size();
+            broker.dbirth = () -> broker.current.events.accept(new EdgeSession.Rebirth());
+            broker.current.events.accept(new EdgeSession.Rebirth());
+        }
+        releaseRead();
+        await("the held sample", () -> broker.of("DDATA").stream().anyMatch(Got::replay));
+        synchronized (broker) {
+            assertEquals(List.of("NBIRTH", "DBIRTH", "NBIRTH", "DBIRTH", "DDATA"),
+                    broker.got.subList(from, broker.got.size()).stream().limit(5).map(Got::type).toList());
+        }
+    }
+
+    /** SB7: asked for while a stored sample is read from the disk. */
+    @Test
+    void noReplayLeavesAfterARequestDuringTheDiskRead() throws Exception {
+        Running r = new Running(true, 200, 0, 50);
+        await("live data", () -> broker.max(r.stream()) >= 3);
+        java.util.concurrent.atomic.AtomicInteger at = new java.util.concurrent.atomic.AtomicInteger(-1);
+        broker.drop();
+        Thread.sleep(100);
+        r.session.storeRead = () -> {   // set while no replay runs, the one of the start included
+            synchronized (broker) {
+                if (at.get() < 0) {
+                    at.set(broker.got.size());
+                    broker.current.events.accept(new EdgeSession.Rebirth());
+                }
+            }
+        };
+        broker.set(() -> broker.up = true);
+        await("the replay", () -> at.get() >= 0 && broker.of("NBIRTH").size() == 3);
+        awaitNoHole(r);
+        synchronized (broker) {
+            assertEquals("NBIRTH", broker.got.get(at.get()).type());
+        }
+    }
+
+    /** The definition comes back only on a later connection, long after the replay of everything else ended. */
+    @Test
+    void parkedSamplesOutliveAConnectionToo() throws Exception {
+        verifyEveryMs = 10;
+        Running r = new Running(true, 100, 0, 1);
+        await("live data", () -> broker.max(r.stream()) >= 3);
+        broker.drop();
+        Thread.sleep(500);
+        broker.set(() -> broker.up = true);
+        await("live again", () -> broker.max(r.stream()) > 10);
+        long owed = broker.max(r.stream());
+        useFromNow(def("2.0.0"));
+        int births = broker.of("NBIRTH").size();
+        broker.current.events.accept(new EdgeSession.Rebirth());
+        await("rebirth", () -> broker.of("NBIRTH").size() == births + 1);
+        assertTrue(broker.numbers(r.stream()).headSet(owed, true).size() <= owed, "the replay was still under way");
+        long at = broker.max(r.stream());
+        await("the margin to pass", () -> broker.max(r.stream()) > at + 30);
+        useFromNow(def("1.0.0"));
+        broker.drop();
+        Thread.sleep(50);
+        broker.set(() -> broker.up = true);
+        await("everything owed", () -> broker.numbers(r.stream()).headSet(owed, true).size() == owed + 1);
+        noConflict();
+    }
+
+    /** SB8: confirmed while a sample is read; it is stored, and neither it nor a replay leaves any more. */
+    @Test
+    void noDataLeavesOnceTheInputsAreRefusedWithinACycle() throws Exception {
+        refusedWithinACycle(false);
+    }
+
+    /** The same with a birth asked for, which would otherwise come next. */
+    @Test
+    void noBirthLeavesOnceTheInputsAreRefusedWithinACycle() throws Exception {
+        refusedWithinACycle(true);
+    }
+
+    private void refusedWithinACycle(boolean rebirth) throws Exception {
+        verifyEveryMs = 10;
+        Running r = new Running(true, 60_000, 0, 1);
+        await("live data", () -> broker.max(r.stream()) >= 10);
+        broker.drop();
+        Thread.sleep(300);
+        broker.set(() -> broker.up = true);
+        await("a second session, with its replay to do", () -> broker.of("DBIRTH").size() == 2);
+        holdRead();
+        long stored = r.store.nextOrdinal();
+        int sent = broker.of("DDATA").size();
+        int births = broker.of("NBIRTH").size();
+        valid = false;
+        Thread.sleep(500);   // three mismatches, 20 ms apart
+        if (rebirth) {
+            broker.current.events.accept(new EdgeSession.Rebirth());
+        }
+        releaseRead();
+        r.thread.join(10_000);
+        assertEquals(1, r.end.get());
+        assertEquals(sent, broker.of("DDATA").size());
+        assertEquals(births, broker.of("NBIRTH").size());
+        assertEquals(stored + 1, r.store.nextOrdinal());
+        assertEquals("NDEATH", broker.got.get(broker.got.size() - 1).type());
+    }
+
+    /** SB8: confirmed while the birth itself reads its samples. */
+    @Test
+    void noBirthLeavesOnceTheInputsAreRefusedDuringItsRead() throws Exception {
+        verifyEveryMs = 10;
+        Running r = new Running(false, 5_000, 0, 50);
+        await("live data", () -> broker.max(r.stream()) >= 0);
+        holdRead();
+        broker.current.events.accept(new EdgeSession.Rebirth());
+        java.util.concurrent.CountDownLatch cycle = readGate;
+        readHeld = false;
+        readGate = new java.util.concurrent.CountDownLatch(1);
+        cycle.countDown();
+        await("the read of the birth", () -> readHeld);   // the request is handled before the next cycle
+        valid = false;
+        Thread.sleep(500);   // three mismatches, 20 ms apart
+        releaseRead();
+        r.thread.join(10_000);
+        assertEquals(1, r.end.get());
+        assertEquals(1, broker.of("NBIRTH").size());
+        assertEquals("NDEATH", broker.got.get(broker.got.size() - 1).type());
+    }
+
+    /** SB8: the host comes while the registry is in doubt; the birth waits until that is over. */
+    @Test
+    void aHostThatComesDuringAMismatchGetsNoBirthYet() throws Exception {
+        verifyEveryMs = 10;
+        recheckMs = 60_000;
+        broker.host = null;
+        Running r = new Running(false, 5_000, 0, 50);
+        await("a connection", () -> broker.current != null && broker.current.open);
+        useFromNow(DEF);   // verified for this connection
+        valid = false;
+        Thread.sleep(200);
+        broker.current.events.accept(new EdgeSession.HostState(true, 1));
+        Thread.sleep(200);
+        assertTrue(broker.of("NBIRTH").isEmpty());
+        assertTrue(r.thread.isAlive());
+    }
+
+    private void holdRead() throws InterruptedException {
+        readHeld = false;
+        readGate = new java.util.concurrent.CountDownLatch(1);
+        await("a read under way", () -> readHeld);
+    }
+
+    private void releaseRead() {
+        java.util.concurrent.CountDownLatch g = readGate;
+        readGate = null;
+        g.countDown();
+    }
+
+    /** Nothing can be owed without a store, whatever definition the next birth has. */
+    @Test
+    void aRebirthWithAnotherDefinitionNeedsNoStore() throws Exception {
+        verifyEveryMs = 10;
+        Running r = new Running(false, 5_000, 0, 50);
+        await("live data", () -> broker.max(r.stream()) >= 0);
+        useFromNow(def("2.0.0"));
+        broker.current.events.accept(new EdgeSession.Rebirth());
+        await("the second birth", () -> broker.of("DBIRTH").size() == 2);
+        long at = broker.max(r.stream());
+        await("data after it", () -> broker.max(r.stream()) > at + 3);
+        assertEquals(0, r.stop());
+    }
+
+    /** Parked while nothing else is owed, then the process ends: the next one starts under the old definition. */
+    @Test
+    void aSampleParkedAfterTheReplayIsSentByTheNextProcess() throws Exception {
+        verifyEveryMs = 10;
+        Running r = new Running(true, 50, 0, 50);
+        await("the first replay to be over", () -> broker.max(r.stream()) >= 0 && r.store.replayFrom() < 0);
+        useFromNow(def("2.0.0"));
+        holdRead();
+        long number = broker.max(r.stream()) + 1;
+        broker.current.events.accept(new EdgeSession.Rebirth());
+        releaseRead();
+        await("much later", () -> broker.max(r.stream()) > number + 30);
+        assertFalse(broker.numbers(r.stream()).contains(number));
+        assertEquals(0, r.stop());
+
+        definition = def("1.0.0");
+        Running next = new Running(true, 50, 0, 50);
+        await("the parked sample", () -> broker.numbers(r.stream()).contains(number));
+        noConflict();
+        next.stop();
+    }
+
+    /** Returns once the session has it as the latest. */
+    private void useFromNow(byte[] d) throws InterruptedException {
+        definition = d;
+        int n = verified;
+        await("two more verifications", () -> verified > n + 1);
+    }
+
+    /** What is owed under a definition that is gone for a while is sent once that definition is back. */
+    @Test
+    void theOwedSamplesOutliveAnotherDefinition() throws Exception {
+        verifyEveryMs = 10;
+        Running r = new Running(true, 200, 0, 1);
+        await("live data", () -> broker.max(r.stream()) >= 3);
+        broker.drop();
+        Thread.sleep(800);
+        broker.set(() -> broker.up = true);
+        await("second birth", () -> broker.of("NBIRTH").size() == 2);
+        await("live again", () -> broker.max(r.stream()) > 20);
+        long owed = broker.max(r.stream());
+        for (String version : List.of("2.0.0", "1.0.0")) {
+            int births = broker.of("NBIRTH").size();
+            useFromNow(def(version));
+            broker.current.events.accept(new EdgeSession.Rebirth());
+            await("rebirth", () -> broker.of("NBIRTH").size() == births + 1);
+        }
+        assertTrue(broker.numbers(r.stream()).headSet(owed, true).size() <= owed, "the replay was still under way");
+        // A sample read under 2.0.0 while its last birth was being replaced stays unsent; its number is in the alarm.
+        await("everything owed", () -> broker.numbers(r.stream()).headSet(owed, true).size() == owed + 1);
+        noConflict();
+    }
+
+    /** SB8: used from the next birth. */
+    @Test
+    void aChangedDefinitionWaitsForTheNextBirth() throws Exception {
+        verifyEveryMs = 30;
+        Running r = new Running(true, 200, 0, 50);
+        await("live data", () -> broker.max(r.stream()) >= 3);
+        useFromNow(def("2.0.0"));
+        long at = broker.max(r.stream());
+        await("more data", () -> broker.max(r.stream()) > at + 20);
+        assertEquals(1, broker.of("NBIRTH").size(), "Muninn sends no birth on its own yet");
+        broker.current.events.accept(new EdgeSession.Rebirth());
+        await("rebirth", () -> broker.of("NBIRTH").size() == 2);
+        SparkplugBPayload p;
+        synchronized (broker) {
+            p = decode(broker.raw.get(broker.got.lastIndexOf(broker.of("NBIRTH").get(1))));
+        }
+        org.junit.jupiter.api.Assertions.assertArrayEquals(def("2.0.0"),
+                (byte[]) metric(p, SparkplugCodec.GOVERNED_DEFINITION));
     }
 
     @Test
