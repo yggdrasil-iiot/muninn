@@ -132,7 +132,7 @@ class NonUdtDefinitionTest {
 
         EdgeSessionTest.Recording t = new EdgeSessionTest.Recording();
         List<SampledMember> sample = List.of(new SampledMember("Rpm", MetricDataType.Double, 1.0, 0L, null, null));
-        assertEquals(1, new EdgeSession(t, verifier, () -> sample, "g", "e", null)
+        assertEquals(1, new EdgeSession(t, verifier, () -> sample, "g", "e", null, SessionNumbers.inMemory(false))
                 .run(new LinkedBlockingQueue<>(), 1, 3));
         for (String type : List.of("NBIRTH", "DBIRTH", "NDATA", "DDATA")) {
             assertTrue(t.published(type).isEmpty(), type + " published for a non-UDT");
@@ -147,7 +147,7 @@ class NonUdtDefinitionTest {
         EdgeSession.Verifier verifier = MuninnMain.birthVerifier(registry, REF, VERSION, null, null, true, true);
         EdgeSessionTest.Recording t = new EdgeSessionTest.Recording();
         List<SampledMember> sample = List.of(new SampledMember("Rpm", MetricDataType.Double, 1.0, 0L, null, null));
-        assertEquals(0, new EdgeSession(t, verifier, () -> sample, "g", "e", null)
+        assertEquals(0, new EdgeSession(t, verifier, () -> sample, "g", "e", null, SessionNumbers.inMemory(false))
                 .run(new LinkedBlockingQueue<>(), 1, 2));
         assertEquals(1, t.published("NBIRTH").size());
         assertEquals(2, t.published("NDATA").size());

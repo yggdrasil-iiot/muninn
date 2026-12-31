@@ -51,16 +51,21 @@ class ReconnectSessionTest {
         final List<Long> wills = new ArrayList<>();
         final List<String> subscriptions = new ArrayList<>();
         boolean up = true;
+        /** While not up, no socket opens either, so no CONNECT leaves. */
+        boolean unreachable;
         /** Takes DDATA without an error and delivers none: a link that is dead but not yet noticed. */
         boolean swallow;
         /** How many DDATA {@link #swallow} took. */
         int swallowed;
         /** The next publish of a DDATA fails. */
         boolean failPublish;
+        /** The connection breaks on an NDEATH. */
+        boolean failDeath;
         /** STATE retained on the broker, or null. */
         Boolean host = true;
         LinkImpl current;
         int connects;
+        long lastConnectAt;
 
         final class LinkImpl implements ReconnectSession.Link {
             final Consumer<EdgeSession.Event> events;
@@ -76,6 +81,10 @@ class ReconnectSessionTest {
             public void connect(String willTopic, byte[] will) throws Exception {
                 synchronized (Broker.this) {
                     connects++;
+                    lastConnectAt = System.nanoTime();
+                    if (!up && unreachable) {
+                        throw new EdgeSession.NotSent(new IOException("no route"));
+                    }
                     if (!up) {
                         throw new IOException("refused");
                     }
@@ -101,6 +110,9 @@ class ReconnectSessionTest {
                     String type = topic.split("/")[2];
                     if (!open) {
                         throw new IOException("not connected");
+                    }
+                    if (failDeath && type.equals("NDEATH")) {
+                        throw new IOException("connection reset");
                     }
                     if (failPublish && type.equals("DDATA")) {
                         failPublish = false;
@@ -191,6 +203,11 @@ class ReconnectSessionTest {
     private volatile long readDelayMs;
     private volatile String verifiedDevice = "d";
     private int reads;
+    private volatile boolean emptyRead;
+    /** Whether the sessions number their births. */
+    private boolean births = true;
+    private BirthClock clock;
+    private long firstWaitMs = 20;
     private final List<Running> started = new ArrayList<>();
 
     private final EdgeSession.Verifier verifier = () -> {
@@ -210,6 +227,9 @@ class ReconnectSessionTest {
             throw new IOException("opc ua server away");
         }
         Thread.sleep(readDelayMs);
+        if (emptyRead) {
+            return List.of();
+        }
         long n = reads++;
         return List.of(new SampledMember("Rpm", MetricDataType.Double, (double) n, 0L, n, n));
     }
@@ -217,20 +237,28 @@ class ReconnectSessionTest {
     private final class Running {
         final ReconnectSession session;
         final SampleStore store;
+        final SessionNumbers numbers;
         final Thread thread;
         final AtomicReference<Object> end = new AtomicReference<>();
 
         Running(boolean stored, long marginMs, long retryMs, int batch) throws Exception {
             store = stored ? SampleStore.open(dir, "g", "e", "d", 10_000_000, 1_000_000_000L) : null;
+            numbers = stored ? SessionNumbers.open(dir.resolve("session"), "g", "e", births, -1)
+                    : SessionNumbers.inMemory(births);
             session = new ReconnectSession(broker, verifier, ReconnectSessionTest.this::read, "g", "e",
-                    verifier.verify(), store,
-                    new ReconnectSession.Options(10, 0, "host", marginMs, batch, retryMs, 20, 80, 60_000, 200));
+                    verifier.verify(), store, numbers,
+                    new ReconnectSession.Options(10, 0, "host", marginMs, batch, retryMs, firstWaitMs, 4 * firstWaitMs, 60_000,
+                            200));
+            if (clock != null) {
+                session.clock = clock;
+            }
             thread = new Thread(() -> {
                 try {
                     end.set(session.run());
                 } catch (Throwable t) {
                     end.set(t);
                 } finally {
+                    numbers.close();
                     try {
                         if (store != null) {
                             store.close();
@@ -255,7 +283,30 @@ class ReconnectSessionTest {
         }
     }
 
+    /** SB1, SB4 and SB5, for whatever a test here made the session send. */
     @AfterEach
+    void everyMessageCarriesTheNumberOfItsBirth() throws Exception {
+        stopAll();
+        java.util.Set<String> used = new java.util.HashSet<>();
+        String current = null;
+        for (int i = 0; i < broker.raw.size(); i++) {
+            SparkplugBPayload p = decode(broker.raw.get(i));
+            String type = broker.got.get(i).type();
+            List<String> numbers = new ArrayList<>();
+            for (Metric m : p.getMetrics()) {
+                String n = BirthNumbers.of(m);
+                numbers.add(n == null ? "none" : n);
+            }
+            if (type.equals("NBIRTH")) {
+                current = numbers.get(0);
+                assertEquals(births, !current.equals("none"));
+                assertTrue(!births || used.add(current), "used twice: " + current);
+            }
+            assertEquals(type.equals("NDEATH") ? "none" : current, numbers.remove(0), type);
+            assertTrue(numbers.stream().allMatch("none"::equals), "on metric 0 only: " + type);
+        }
+    }
+
     void stopAll() throws Exception {
         for (Running r : started) {
             r.stop();
@@ -445,6 +496,87 @@ class ReconnectSessionTest {
         noConflict();
         long early = broker.of("DDATA").stream().filter(g -> g.replay() && g.number() == 5).count();
         assertTrue(early <= 2, "a sample delivered long ago is not sent in every session, but was " + early + " times");
+    }
+
+    /** The default: a session, a new connection and a Rebirth without any birth number (checked after the test). */
+    @Test
+    void withoutNumbersTheSessionRunsAsBefore() throws Exception {
+        births = false;
+        Running r = new Running(true, 5_000, 0, 50);
+        await("live data", () -> broker.max(r.stream()) >= 3);
+        broker.set(() -> broker.current.events.accept(new EdgeSession.Rebirth()));
+        await("rebirth", () -> broker.of("NBIRTH").size() >= 2);
+        broker.set(() -> broker.current.events.accept(new EdgeSession.ConnectionLost("test")));
+        await("new session", () -> broker.of("NBIRTH").size() >= 3);
+        assertEquals(List.of(0L, 1L), broker.wills);
+    }
+
+    @Test
+    void aRebirthWaitsForATimeOfItsOwn() throws Exception {
+        java.util.concurrent.atomic.AtomicLong calls = new java.util.concurrent.atomic.AtomicLong();
+        clock = new BirthClock(() -> 1000 + calls.getAndIncrement() / 4);
+        new Running(false, 5_000, 0, 50);
+        await("birth", () -> !broker.of("DBIRTH").isEmpty());
+        broker.set(() -> broker.current.events.accept(new EdgeSession.Rebirth()));
+        await("rebirth", () -> broker.of("NBIRTH").size() >= 2);
+        assertEquals(List.of(1000L, 1001L), broker.of("NBIRTH").stream().map(Got::publishTs).toList());
+    }
+
+    @Test
+    void aNumberedBirthNeedsAMemberToCarryTheNumber() throws Exception {
+        emptyRead = true;
+        new Running(false, 5_000, 0, 50);
+        await("attempts", () -> broker.connects >= 3);
+        assertEquals(0, broker.of("NBIRTH").size());
+        emptyRead = false;
+        await("birth", () -> !broker.of("DBIRTH").isEmpty());
+
+        definition = new String(def("1.0.0"), StandardCharsets.UTF_8).replaceFirst("\\[\\{.*?\\}\\]", "[]")
+                .getBytes(StandardCharsets.UTF_8);
+        int before = broker.of("NBIRTH").size();
+        broker.set(() -> broker.current.events.accept(new EdgeSession.Rebirth()));
+        started.get(0).thread.join(10_000);
+        assertEquals(1, started.get(0).end.get());
+        assertEquals(before, broker.of("NBIRTH").size());
+    }
+
+    /** SB9 counts CONNECT packets: a refused one takes a bdSeq, an attempt that reached no broker does not. */
+    @Test
+    void onlyAConnectThatLeftTakesABdSeq() throws Exception {
+        broker.up = false;
+        broker.unreachable = true;
+        new Running(true, 5_000, 0, 50);
+        await("attempts", () -> broker.connects >= 3);
+        broker.set(() -> broker.up = true);
+        await("birth", () -> !broker.of("NBIRTH").isEmpty());
+        assertEquals(List.of(0L), broker.wills);
+    }
+
+    /** The session ends before it has looked at the failure. */
+    @Test
+    void anAttemptThatNeverLeftTakesNoBdSeqAtTheEndEither() throws Exception {
+        broker.up = false;
+        broker.unreachable = true;
+        SessionNumbers numbers = SessionNumbers.inMemory(true);
+        new ReconnectSession(broker, verifier, this::read, "g", "e", verifier.verify(), null, numbers,
+                new ReconnectSession.Options(10, 1, "host", 0, 50, 0, 20, 80, 60_000, 200)).run();
+        assertEquals(1, broker.connects);
+        assertEquals(0, numbers.nextBdSeq());
+    }
+
+    /** SB9: the host goes offline, and the connection is lost before the NDEATH; the next CONNECT still waits. */
+    @Test
+    void aConnectionThatFailsAtItsOrderlyEndIsWaitedFor() throws Exception {
+        firstWaitMs = 400;
+        new Running(true, 200, 0, 50);
+        await("live data", () -> !broker.of("DDATA").isEmpty());
+        long lost = System.nanoTime();
+        broker.set(() -> {
+            broker.failDeath = true;
+            broker.current.events.accept(new EdgeSession.HostState(false, 2));
+        });
+        await("the next CONNECT", () -> broker.connects == 2);
+        assertTrue(broker.lastConnectAt - lost >= 400_000_000L, (broker.lastConnectAt - lost) + " ns");
     }
 
     @Test

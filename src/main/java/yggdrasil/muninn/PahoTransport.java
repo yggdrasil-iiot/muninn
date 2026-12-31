@@ -1,8 +1,13 @@
 package yggdrasil.muninn;
 
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.BlockingQueue;
 import java.util.function.Consumer;
+
+import javax.net.ssl.SSLException;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -10,6 +15,7 @@ import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken;
 import org.eclipse.paho.client.mqttv3.MqttCallback;
 import org.eclipse.paho.client.mqttv3.MqttClient;
 import org.eclipse.paho.client.mqttv3.MqttConnectOptions;
+import org.eclipse.paho.client.mqttv3.MqttException;
 import org.eclipse.paho.client.mqttv3.MqttMessage;
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence;
 import org.eclipse.tahu.message.SparkplugBPayloadDecoder;
@@ -57,11 +63,30 @@ public final class PahoTransport implements ReconnectSession.Link, MqttCallback 
         o.setCleanSession(true);
         o.setWill(willTopic, willPayload, 1, false);
         o.setKeepAliveInterval(keepAliveS);
+        // By default Paho answers a failed 3.1.1 CONNECT with a 3.1 one, which would repeat the bdSeq of the Will.
+        o.setMqttVersion(MqttConnectOptions.MQTT_VERSION_3_1_1);
         LateHangUpSockets.use(o, broker);
         client = new MqttClient(broker, clientId, new MemoryPersistence());
         client.setCallback(this);
-        client.connect(o);
+        try {
+            client.connect(o);
+        } catch (MqttException e) {
+            throw reachedNoBroker(e) ? new EdgeSession.NotSent(e) : e;
+        }
         client.setTimeToWait(publishLimitMs);
+    }
+
+    /**
+     * Paho opens the socket, with TLS its handshake too, and then sends the CONNECT. A refused socket has its own reason. Under reason 0
+     * with a cause come the other failures of the opening, but also an answer that cannot be parsed (an EOFException): so only the causes
+     * that belong to a socket count. A socket that fails later has reason 32109.
+     */
+    static boolean reachedNoBroker(MqttException e) {
+        Throwable c = e.getCause();
+        return e.getReasonCode() == MqttException.REASON_CODE_SERVER_CONNECT_ERROR
+                || e.getReasonCode() == MqttException.REASON_CODE_CLIENT_EXCEPTION
+                && (c instanceof UnknownHostException || c instanceof SocketException || c instanceof SocketTimeoutException
+                    || c instanceof SSLException);
     }
 
     @Override

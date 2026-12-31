@@ -71,7 +71,7 @@ class EdgeSessionTest {
         }
     }
 
-    static final class Recording implements EdgeSession.Transport {
+    static class Recording implements EdgeSession.Transport {
         final List<Call> calls = new ArrayList<>();
 
         private static SparkplugBPayload decode(byte[] b) throws Exception {
@@ -124,7 +124,7 @@ class EdgeSessionTest {
     }
 
     private EdgeSession session(Recording t, String device, String host) {
-        return new EdgeSession(t, verifier(device), () -> SAMPLE, "g", "e", host);
+        return new EdgeSession(t, verifier(device), () -> SAMPLE, "g", "e", host, SessionNumbers.inMemory(false));
     }
 
     @Test
@@ -202,7 +202,7 @@ class EdgeSessionTest {
                 throw new ProvenanceException("provenance mismatch");
             }
             return new EdgeSession.Birth(def(), parsed(), null);
-        }, () -> SAMPLE, "g", "e", null);
+        }, () -> SAMPLE, "g", "e", null, SessionNumbers.inMemory(false));
         BlockingQueue<EdgeSession.Event> events = new LinkedBlockingQueue<>();
         events.add(new EdgeSession.Rebirth());
 
@@ -217,7 +217,7 @@ class EdgeSessionTest {
         Recording t = new Recording();
         EdgeSession s = new EdgeSession(t, () -> {
             throw new ProvenanceException("provenance mismatch");
-        }, () -> SAMPLE, "g", "e", null);
+        }, () -> SAMPLE, "g", "e", null, SessionNumbers.inMemory(false));
         assertEquals(1, s.run(new LinkedBlockingQueue<>(), 1, 0));
         assertTrue(t.published("NBIRTH").isEmpty());
         assertEquals(1, t.published("NDEATH").size());
@@ -248,7 +248,7 @@ class EdgeSessionTest {
         Recording t = new Recording();
         new EdgeSession(t, verifier(null), () -> List.of(
                 new SampledMember("Rpm", MetricDataType.String, "1535", 0L, null, null),
-                new SampledMember("Running", MetricDataType.Boolean, true, 0L, null, null)), "g", "e", null)
+                new SampledMember("Running", MetricDataType.Boolean, true, 0L, null, null)), "g", "e", null, SessionNumbers.inMemory(false))
                 .run(new LinkedBlockingQueue<>(), 1, 1);
         assertEquals(List.of("Running"), t.published("NDATA").get(0).names());
     }
@@ -405,7 +405,7 @@ class EdgeSessionTest {
                 new SampledMember("Rpm", MetricDataType.Double, 1535.0, 0L, null, null),
                 // The DataType attribute could not be read: the DBIRTH declares the definition's type.
                 SampledMember.missing("Running", null, SampledMember.READ_FAILED, null, null, null)),
-                "g", "e", null).run(new LinkedBlockingQueue<>(), 1, 1);
+                "g", "e", null, SessionNumbers.inMemory(false)).run(new LinkedBlockingQueue<>(), 1, 1);
 
         Call dbirth = t.published("DBIRTH").get(0);
         assertEquals(List.of("Rpm", "Running"), dbirth.names());
@@ -432,7 +432,7 @@ class EdgeSessionTest {
                 new SampledMember("Rpm", MetricDataType.Double, 1535.0, 0L, null, null),
                 SampledMember.missing("Running", MetricDataType.Boolean, SampledMember.VALUE_ABSENT,
                         0x80340000L, 1L, 2L)),
-                "g", "e", null).run(new LinkedBlockingQueue<>(), 1, 1);
+                "g", "e", null, SessionNumbers.inMemory(false)).run(new LinkedBlockingQueue<>(), 1, 1);
         Metric running = named(t.published("NDATA").get(0), "Running");
         assertTrue(running.getIsNull());
         assertEquals(SampledMember.VALUE_ABSENT,
@@ -448,7 +448,114 @@ class EdgeSessionTest {
                 new SampledMember("Rpm", MetricDataType.Double, 1535.0, 0L, null, null),
                 SampledMember.missing("Ghost", null, SampledMember.READ_FAILED, null, null, null),
                 SampledMember.missing("Running", MetricDataType.String, SampledMember.TYPE_MISMATCH, 0L, null, null)),
-                "g", "e", null).run(new LinkedBlockingQueue<>(), 1, 1);
+                "g", "e", null, SessionNumbers.inMemory(false)).run(new LinkedBlockingQueue<>(), 1, 1);
         assertEquals(List.of("Rpm"), t.published("DBIRTH").get(0).names());
+    }
+
+    private static String number(Call c, int metric) {
+        return BirthNumbers.of(c.payload().getMetrics().get(metric));
+    }
+
+    /** Without numbers the NBIRTH still goes out before the first read; with them a failed read leaves no NBIRTH. */
+    @Test
+    void onlyABirthWithANumberWaitsForTheFirstRead() throws Exception {
+        for (boolean births : new boolean[] {false, true}) {
+            Recording t = new Recording();
+            EdgeSession s = new EdgeSession(t, verifier("site:line"), () -> {
+                throw new java.io.IOException("no read");
+            }, "g", "e", null, SessionNumbers.inMemory(births));
+            s.connect();
+            assertThrows(java.io.IOException.class, s::birth);
+            assertEquals(births ? 0 : 1, t.published("NBIRTH").size());
+        }
+    }
+
+    @Test
+    void aBirthWaitsForATimeOfItsOwn() throws Exception {
+        Recording t = new Recording();
+        EdgeSession s = new EdgeSession(t, verifier(null), () -> SAMPLE, "g", "e", null, SessionNumbers.inMemory(true));
+        java.util.Iterator<Long> ticks = List.of(1000L, 1000L, 1000L, 1007L).iterator();
+        s.clock = new BirthClock(ticks::next);
+        s.connect();
+        s.birth();
+        s.birth();
+        assertEquals(List.of(1000L, 1007L),
+                t.published("NBIRTH").stream().map(c -> c.payload().getTimestamp().getTime()).toList());
+    }
+
+    /** The rule against messages without a metric comes with the numbers; without them nothing changes. */
+    @Test
+    void anEmptyReadStillGivesAnNdataWithoutNumbers() throws Exception {
+        Recording t = new Recording();
+        new EdgeSession(t, verifier(null), List::of, "g", "e", null, SessionNumbers.inMemory(false))
+                .run(new LinkedBlockingQueue<>(), 1, 2);
+        assertEquals(2, t.published("NDATA").size());
+    }
+
+    @Test
+    void aConnectThatNeverLeftTakesNoBdSeq() throws Exception {
+        SessionNumbers numbers = SessionNumbers.inMemory(false);
+        Recording t = new Recording() {
+            private int attempts;
+
+            @Override
+            public void connect(String willTopic, byte[] will) throws Exception {
+                if (attempts++ == 0) {
+                    throw new EdgeSession.NotSent(new java.io.IOException("refused"));
+                }
+                super.connect(willTopic, will);
+            }
+        };
+        EdgeSession s = new EdgeSession(t, verifier(null), () -> SAMPLE, "g", "e", null, numbers);
+        assertThrows(EdgeSession.NotSent.class, s::connect);
+        s.connect();
+        assertEquals(0, s.bdSeq());
+    }
+
+    @Test
+    void everyMessageOfABirthCarriesItsNumberOnTheFirstMetricOnly() throws Exception {
+        for (String device : new String[] {null, "site:line"}) {
+            Recording t = new Recording();
+            SessionNumbers numbers = SessionNumbers.inMemory(true);
+            EdgeSession s = new EdgeSession(t, verifier(device), () -> SAMPLE, "g", "e", null, numbers);
+            s.connect();
+            assertTrue(s.birth());
+            s.data();
+            assertTrue(s.handle(new EdgeSession.Rebirth()));
+            s.data();
+            s.stop();
+            List<String> births = t.published("NBIRTH").stream().map(c -> number(c, 0)).toList();
+            assertEquals(2, new java.util.HashSet<>(births).size());
+            assertEquals(2, t.published("NBIRTH").stream().map(c -> c.payload().getTimestamp()).distinct().count(),
+                    "two births of one connection never share a time");
+            int birth = -1;
+            for (Call c : t.calls.stream().filter(c -> c.op().equals("publish")).toList()) {
+                birth += c.topic().contains("/NBIRTH/") ? 1 : 0;
+                assertTrue(births.get(birth) != null);
+                assertEquals(c.topic().contains("/NDEATH/") ? null : births.get(birth), number(c, 0), c.topic());
+                for (int i = 1; i < c.payload().getMetrics().size(); i++) {
+                    assertNull(number(c, i), c.topic());
+                }
+            }
+        }
+    }
+
+    @Test
+    void withBirthNumbersNoMessageGoesOutWithoutAMetric() throws Exception {
+        Recording node = new Recording();
+        assertEquals(0, new EdgeSession(node, verifier(null), List::of, "g", "e", null, SessionNumbers.inMemory(true))
+                .run(new LinkedBlockingQueue<>(), 1, 2));
+        assertEquals(List.of(), node.published("NDATA"));
+
+        Recording device = new Recording();
+        assertThrows(IllegalStateException.class, () -> new EdgeSession(device, verifier("site:line"), List::of, "g", "e",
+                null, SessionNumbers.inMemory(true)).run(new LinkedBlockingQueue<>(), 1, 2));
+        assertEquals(List.of(), device.published("NBIRTH"), "an NBIRTH whose DBIRTH cannot follow is not sent");
+
+        Recording empty = new Recording();
+        assertEquals(1, new EdgeSession(empty, () -> new EdgeSession.Birth(def(),
+                new UdtDefinition("T", "1", List.of(), List.of(), null), null), () -> SAMPLE, "g", "e", null,
+                SessionNumbers.inMemory(true)).run(new LinkedBlockingQueue<>(), 1, 2));
+        assertEquals(List.of(), empty.published("NBIRTH"));
     }
 }

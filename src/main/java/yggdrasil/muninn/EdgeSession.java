@@ -84,22 +84,34 @@ public final class EdgeSession {
     private final String group;
     private final String edge;
     private final String primaryHost;
+    private final SessionNumbers numbers;
+    /** Replaced only by tests, before the session starts. */
+    BirthClock clock = new BirthClock(System::currentTimeMillis);
 
     private long bdSeq;
+    private SessionNumbers.BirthNumber number;
     private long seq;
     private Birth birth;
     private boolean born;
     private long lastOnline = Long.MIN_VALUE;
     private int dataCycles;
 
-    public EdgeSession(Transport transport, Verifier verifier, Sampler sampler, String group, String edge,
-            String primaryHost) {
+    EdgeSession(Transport transport, Verifier verifier, Sampler sampler, String group, String edge,
+            String primaryHost, SessionNumbers numbers) {
+        this.numbers = numbers;
         this.transport = transport;
         this.verifier = verifier;
         this.sampler = sampler;
         this.group = group;
         this.edge = edge;
         this.primaryHost = primaryHost;
+    }
+
+    /** A connect that failed before the CONNECT packet left: no broker was reached. */
+    static final class NotSent extends Exception {
+        NotSent(Exception cause) {
+            super(cause.getMessage(), cause);
+        }
     }
 
     public static String stateTopic(String hostId) {
@@ -174,14 +186,20 @@ public final class EdgeSession {
         } else if (born && s.timestamp() >= lastOnline) {
             // The host went away: NDEATH, drop the connection, start a new session and wait for it.
             stop();
-            bdSeq = (bdSeq + 1) % 256;
             connect();
         }
         return true;
     }
 
     void connect() throws Exception {
-        transport.connect(topic("NDEATH", null), encode(SparkplugCodec.buildNdeath(bdSeq)));
+        bdSeq = numbers.nextBdSeq();
+        clock.connected();
+        try {
+            transport.connect(topic("NDEATH", null), encode(SparkplugCodec.buildNdeath(bdSeq)));
+        } catch (NotSent e) {
+            numbers.bdSeqNotSent();
+            throw e;
+        }
         transport.subscribe(topic("NCMD", null));
         if (primaryHost != null) {
             transport.subscribe(stateTopic(primaryHost));
@@ -194,19 +212,31 @@ public final class EdgeSession {
 
     /** Complete birth sequence after re-verifying; on refusal publishes NDEATH and ends. */
     boolean birth() throws Exception {
+        SessionNumbers.BirthNumber n;
         try {
-            birth = verifier.verify();
+            Birth b = verifier.verify();
+            n = numbers.nextBirth();
+            if (n != null && b.definition().members().isEmpty()) {
+                throw new ProvenanceException("the definition has no members, so no data could carry a birth number");
+            }
+            birth = b;
         } catch (ProvenanceException ex) {
             System.err.println("[MUNINN] refuse: " + ex.getMessage());
             stop();
             return false;
         }
+        // With numbers, read first: a DBIRTH without a metric must not leave an NBIRTH behind (SB4).
+        List<SampledMember> now = n == null || birth.device() == null ? null : conformant();
+        if (now != null && now.isEmpty()) {
+            throw new IllegalStateException("no birth: the instance has no member of the definition");
+        }
+        number = n;
         seq = 0;
         transport.publish(topic("NBIRTH", null),
-                encode(SparkplugCodec.buildSessionNbirth(birth.definitionBytes(), bdSeq)), 0);
+                encode(SparkplugCodec.buildSessionNbirth(birth.definitionBytes(), bdSeq, clock.next())), 0);
         if (birth.device() != null) {
             transport.publish(topic("DBIRTH", birth.device()),
-                    encode(SparkplugCodec.buildDbirth(conformant(), nextSeq())), 0);
+                    encode(SparkplugCodec.buildDbirth(now == null ? conformant() : now, nextSeq())), 0);
         }
         born = true;
         return true;
@@ -214,6 +244,10 @@ public final class EdgeSession {
 
     void data() throws Exception {
         List<SampledMember> ok = conformant();
+        if (number != null && ok.isEmpty()) {
+            dataCycles++;
+            return;   // SB4: no message without a metric
+        }
         if (birth.device() == null) {
             transport.publish(topic("NDATA", null), encode(SparkplugCodec.buildNdata(ok, nextSeq())), 0);
         } else {
@@ -250,7 +284,9 @@ public final class EdgeSession {
         return device == null ? MqttPublisher.topic(group, type, edge) : MqttPublisher.topic(group, type, edge, device);
     }
 
-    private static byte[] encode(SparkplugBPayload p) throws Exception {
-        return new SparkplugBPayloadEncoder().getBytes(p, false);
+    /** Every message but the NDEATH, whose Will is registered before the birth, says which birth it belongs to. */
+    private byte[] encode(SparkplugBPayload p) throws Exception {
+        boolean death = p.getSeq() == null;
+        return new SparkplugBPayloadEncoder().getBytes(death ? p : SparkplugCodec.numbered(p, number), false);
     }
 }
