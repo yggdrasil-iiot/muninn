@@ -556,7 +556,7 @@ class ReconnectSessionTest {
         assertTrue(early <= 2, "a sample delivered long ago is not sent in every session, but was " + early + " times");
     }
 
-    /** The default: a session, a new connection and a Rebirth without any birth number (checked after the test). */
+    /** With --no-birth-number: a session, a new connection and a Rebirth without any birth number (checked after the test). */
     @Test
     void withoutNumbersTheSessionRunsAsBefore() throws Exception {
         births = false;

@@ -313,6 +313,31 @@ class SessionNumbersTest {
         }
     }
 
+    /** Rollout step 1: a session sends the number without being told to; a single run never does. */
+    @Test
+    void aSessionSendsTheNumberUnlessItIsTakenBack() {
+        assertEquals(true, MuninnMain.sendsBirthNumber(1000, false));
+        assertEquals(false, MuninnMain.sendsBirthNumber(1000, true));
+        assertEquals(false, MuninnMain.sendsBirthNumber(0, false));
+    }
+
+    /** Taking the number back and sending it again uses no number twice, and stays in the stream. */
+    @Test
+    void anOffSessionKeepsTheNumbersForTheNext() throws Exception {
+        SessionNumbers.BirthNumber before;
+        try (SessionNumbers n = SessionNumbers.open(tmp, "g", "e", true, -1)) {
+            before = n.nextBirth();
+        }
+        try (SessionNumbers n = SessionNumbers.open(tmp, "g", "e", false, -1)) {
+            assertNull(n.nextBirth());
+        }
+        try (SessionNumbers n = SessionNumbers.open(tmp, "g", "e", true, -1)) {
+            SessionNumbers.BirthNumber after = n.nextBirth();
+            assertEquals(before.stream(), after.stream());
+            assertEquals(true, after.seq() > before.seq(), before + " then " + after);
+        }
+    }
+
     /** Named directory, below the sample store, or below the home directory; and the flag reaches the numbers. */
     @Test
     void whereTheNumbersAreKept() throws Exception {

@@ -56,7 +56,7 @@
 #
 # Session cases:
 #   SESSION: feed --session with --max-cycles: NBIRTH seq 0 bdSeq 0 (byte-identical), NDATA seq
-#            1..N, then NDEATH bdSeq 0 and exit 0.
+#            1..N, then NDEATH bdSeq 0 and exit 0; a birth number on NBIRTH and NDATA, none on NDEATH.
 #   REBIRTH: an NCMD Node Control/Rebirth -> a second NBIRTH seq 0 with the same bdSeq, data seq
 #            restarts.
 #   REBIRTH-TAMPER: the registry changes under a live session -> a rebirth uses the last verified
@@ -64,7 +64,8 @@
 #   REBIRTH-REVOKED: the grant removed under a live signed session -> three mismatches, NDEATH, exit 1.
 #   REGISTRY-AWAY: the registry is gone under a live session -> alarm, a rebirth still works, data
 #            goes on; back again -> verified.
-#   RESTART: started again with the numbers of the killed session -> bdSeq 1, also with --birth-number.
+#   RESTART: started again with the numbers of the killed session -> bdSeq 1, and a larger birth number.
+#   NUMBER-OFF: --no-birth-number -> no birth number on any message; on again -> a number not used before.
 #   WILL   : the session process is killed -> the broker delivers its Will NDEATH bdSeq 0.
 #   HOST   : --primary-host -> no birth until STATE online; an older offline is ignored; offline ->
 #            NDEATH; online again -> NBIRTH with bdSeq 1.
@@ -133,7 +134,7 @@ ALL_CASES=(
   M2-02/no-floor-n-1 M2-02/no-floor-other-body-n
   SESSION REBIRTH REBIRTH-TAMPER REBIRTH-REVOKED REGISTRY-AWAY
   M2-03/refused-revoked-start M2-03/refused-rollback-start M2-03/restored-session
-  WILL RESTART HOST BROKER-LOSS
+  WILL RESTART NUMBER-OFF HOST BROKER-LOSS
 )
 
 PY=""
@@ -856,6 +857,21 @@ host() {
   java -jar "$MUNINN_JAR_WIN" host "$MQTT_URL" "$@" >/dev/null || fail "host $* failed"
 }
 
+# The observer prints '[OBSERVE] birth <type> <stream>/<number>' for a message that carries a birth number, and
+# '[OBSERVE] birth <type> misplaced' for one that carries a part of it, or carries it on another metric.
+birth_numbers() { sed -n 's/^\[OBSERVE\] birth \([A-Z]*\) /\1 /p' "$OBS_LOG" | tr -d '\r'; }
+one_birth_number() {  # $1=label  $2=the message types that must carry it, in order; sets BIRTH_NUMBER
+  local n; n="$(birth_numbers)"
+  [ "$(printf '%s\n' "$n" | cut -d' ' -f1 | tr '\n' ' ')" = "$2" ] || fail "$1: expected a birth number on '$2' and on nothing else, got: $n"
+  [ "$(printf '%s\n' "$n" | cut -d' ' -f2 | sort -u | wc -l)" -eq 1 ] || fail "$1: more than one birth number: $n"
+  BIRTH_NUMBER="$(printf '%s\n' "$n" | head -1 | cut -d' ' -f2)"
+  [ "$BIRTH_NUMBER" != misplaced ] || fail "$1: a birth number is not whole on the first metric: $n"
+}
+larger_birth_number() {  # $1=label  $2=the number before
+  [ "${BIRTH_NUMBER%/*}" = "${2%/*}" ] && [ "${BIRTH_NUMBER#*/}" -gt "${2#*/}" ] \
+    || fail "$1: expected a larger number of the same stream after $2, got $BIRTH_NUMBER"
+}
+
 # ---------------------------------------------------------------------------
 case_start SESSION "--session 300 --max-cycles 4 -> NBIRTH seq 0, NDATA seq 1..4, NDEATH"
 start_session_observer session
@@ -867,6 +883,7 @@ code=$?
 set -e
 [ "$code" -eq 0 ] || fail "session returned $code — expected 0"
 wait_log "^\[OBSERVE\] NDEATH bdSeq=0$" "session: no NDEATH bdSeq=0 after the last cycle"
+one_birth_number session "NBIRTH NDATA NDATA NDATA NDATA "
 grep -q "^\[OBSERVE\] NBIRTH seq=0 bdSeq=0$" "$OBS_LOG" || fail "session: no NBIRTH seq=0 bdSeq=0"
 for n in 1 2 3 4; do
   grep -q "^\[OBSERVE\] NDATA seq=$n$" "$OBS_LOG" || fail "session: no NDATA seq=$n"
@@ -874,7 +891,7 @@ done
 [ "$(count_log '^\[OBSERVE\] NDATA')" -eq 4 ] || fail "session: expected exactly 4 NDATA"
 cmp -s "$WORK/out/birth-session.bin" "$CANON" || fail "session: NBIRTH bytes not byte-identical to the registry"
 kill_by_mainclass "$MUNINN_JAR_WIN observe"
-pass "NBIRTH seq 0 bdSeq 0 byte-identical; NDATA seq 1..4; NDEATH bdSeq 0; exit 0"
+pass "NBIRTH seq 0 bdSeq 0 byte-identical; NDATA seq 1..4; NDEATH bdSeq 0; one birth number on NBIRTH and NDATA; exit 0"
 
 # ---------------------------------------------------------------------------
 case_start REBIRTH "NCMD rebirth -> NBIRTH seq 0 with the same bdSeq, from the last verified definition"
@@ -1033,6 +1050,7 @@ session_feed "$REGISTRY_WIN" --session 300
 wait_log "^\[OBSERVE\] NDATA seq=2$" "will: session never reached NDATA seq=2"
 kill_by_mainclass "$MUNINN_JAR_WIN feed"
 wait_log "^\[OBSERVE\] NDEATH bdSeq=0$" "will: broker did not deliver the Will NDEATH"
+KILLED_NUMBER="$(birth_numbers | sed -n 's/^NBIRTH //p')"   # RESTART goes on from it
 kill_by_mainclass "$MUNINN_JAR_WIN observe"
 pass "forced kill -> Will NDEATH bdSeq 0 from the broker"
 
@@ -1041,20 +1059,47 @@ case_start RESTART "the killed session starts again with its numbers -> the next
 start_session_observer restart
 set +e
 java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}" --session-store "$SESSION_STORE" --birth-number \
-  --session 300 --max-cycles 2
+  "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}" --session-store "$SESSION_STORE" --session 300 --max-cycles 2
 code=$?
 set -e
 [ "$code" -eq 0 ] || fail "restart: session returned $code — expected 0"
 wait_log "^\[OBSERVE\] NDEATH bdSeq=1$" "restart: no NDEATH bdSeq=1"
 grep -q "^\[OBSERVE\] NBIRTH seq=0 bdSeq=1$" "$OBS_LOG" || fail "restart: no NBIRTH with the next bdSeq"
-numbers="$(sed -n 's/^\[OBSERVE\] birth \([A-Z]*\) /\1 /p' "$OBS_LOG" | tr -d '\r')"
-[ "$(printf '%s\n' "$numbers" | cut -d' ' -f1 | tr '\n' ' ')" = "NBIRTH NDATA NDATA " ] \
-  || fail "restart: expected a birth number on NBIRTH and both NDATA and on nothing else, got: $numbers"
-[ "$(printf '%s\n' "$numbers" | cut -d' ' -f2 | sort -u | wc -l)" -eq 1 ] || fail "restart: more than one birth number: $numbers"
+one_birth_number restart "NBIRTH NDATA NDATA "
+larger_birth_number restart "$KILLED_NUMBER"
 cmp -s "$WORK/out/birth-restart.bin" "$CANON" || fail "restart: a birth number changed the governed definition bytes"
 kill_by_mainclass "$MUNINN_JAR_WIN observe"
 pass "bdSeq goes on after a kill; NBIRTH and data carry one birth number, NDEATH none; the definition bytes stay byte-identical"
+
+# ---------------------------------------------------------------------------
+case_start NUMBER-OFF "--no-birth-number -> no birth number; the next session without it -> the same stream, a larger number"
+before="$BIRTH_NUMBER"   # of RESTART, whose store this case goes on with
+start_session_observer number-off
+set +e
+java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
+  "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}" --session-store "$SESSION_STORE" --session 300 --max-cycles 2 --no-birth-number
+code=$?
+set -e
+[ "$code" -eq 0 ] || fail "number-off: session returned $code — expected 0"
+wait_log "^\[OBSERVE\] NDEATH bdSeq=2$" "number-off: no NDEATH bdSeq=2"
+[ "$(count_log '^\[OBSERVE\] NBIRTH')" -eq 1 ] && grep -Eq "^\[OBSERVE\] NBIRTH seq=0 bdSeq=2"$'\r'"?$" "$OBS_LOG" \
+  || fail "number-off: expected exactly one NBIRTH, seq 0 bdSeq 2"
+cmp -s "$WORK/out/birth-number-off.bin" "$CANON" || fail "number-off: NBIRTH bytes differ from the published definition"
+[ "$(count_log '^\[OBSERVE\] NDATA')" -eq 2 ] || fail "number-off: expected exactly 2 NDATA"
+[ -z "$(birth_numbers)" ] || fail "number-off: a message carries a birth number: $(birth_numbers)"
+kill_by_mainclass "$MUNINN_JAR_WIN observe"
+start_session_observer number-on
+set +e
+java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
+  "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}" --session-store "$SESSION_STORE" --session 300 --max-cycles 1
+code=$?
+set -e
+[ "$code" -eq 0 ] || fail "number-on: session returned $code — expected 0"
+wait_log "^\[OBSERVE\] NDEATH bdSeq=3$" "number-on: no NDEATH bdSeq=3"
+one_birth_number number-on "NBIRTH NDATA "
+larger_birth_number number-on "$before"
+kill_by_mainclass "$MUNINN_JAR_WIN observe"
+pass "off: no number on any message; on again: $before -> $BIRTH_NUMBER"
 
 # ---------------------------------------------------------------------------
 case_start HOST "--primary-host -> birth waits for online; offline -> NDEATH, next bdSeq"
