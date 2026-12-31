@@ -29,7 +29,7 @@ Sparkplug gives `seq` and `bdSeq`. `seq` runs from 0 to 255 and wraps. `bdSeq` r
 
 ## Rules for the producer
 
-- **SB1.** Each `NBIRTH` takes a new `birth_seq`, one higher than the last number from the store. This applies on first connection, on reconnect, on a Rebirth, and on a birth that Muninn sends on its own. A new store starts at 1. When a process starts with an existing store, it skips one number, so the next is two higher. No number is ever used for a second `NBIRTH`. When the largest number is reached, Muninn creates a new stream.
+- **SB1.** Each `NBIRTH` takes a new `birth_seq`, one higher than the last number from the store. This applies on first connection, on reconnect, on a Rebirth, and on a birth that Muninn sends on its own. A new store starts at 1. When a process starts with an existing store, it skips one number, so the next is two higher. No number is ever used for a second `NBIRTH`. When the largest number is reached, Muninn creates a new stream. Within one MQTT connection, no two `NBIRTH`s carry the same payload timestamp. When the clock gives a time that an earlier `NBIRTH` of this connection already carried, Muninn waits until the clock gives a different time. The timestamp is always the real time of sending, and Muninn never adds to it.
 - **SB2.** Muninn writes the number to disk and waits until the disk confirms it (`fsync`) before it publishes the `NBIRTH`.
 - **SB3.** If the store is missing or Muninn cannot read it, Muninn creates a new `birth_stream`, raises an alarm, and continues. If a write fails, Muninn creates a new stream at that moment and holds the stream and its numbers in memory; this is the only exception to SB2. When writes succeed again, Muninn saves this current stream and its last number. While it runs, it never returns to the old stream. If Muninn exits before writes succeed again, the next start reuses the old stream in the store; the numbers it takes remain new, and the consumer sees a stream change. Collection does not stop. Every run mode has a default location for the store. One store belongs to one running Muninn. To restore an old copy, delete the store instead; Muninn then starts a new stream.
 - **SB4.** Every `NBIRTH`, `DBIRTH`, `NDATA`, `DDATA`, and `DDEATH` carries both properties on metric 0, and on no other metric. Muninn adds them after it has put the metrics in their final order (W29). Muninn sends no such message without a metric, and refuses a definition without members.
@@ -72,19 +72,22 @@ Sparkplug gives `seq` and `bdSeq`. `seq` runs from 0 to 255 and wraps. `bdSeq` r
 
 ## Consumers
 
-| consumer | what this file requires | needed before Muninn sends it |
-| --- | --- | --- |
-| JSON bridge | Requires the number per edge (SB13 to SB17), SB19. | yes |
-| `vor` | SB18, SB19, SB24. Today it drops its cached values at a `DDEATH` but accepts `DATA` after it. | yes |
-| `forseti` bridge | SB18, SB19, SB20, SB24. Today it refuses a `DDEATH`, and ends the session as `session-ambiguous` when an `NBIRTH` repeats the `bdSeq` without an `NCMD`. | yes |
+| consumer | what this file requires | needed before Muninn sends the birth number | needed before Muninn sends a `DDEATH`, a birth after the device returns (SB12), or a birth on its own (SB8) |
+| --- | --- | --- | --- |
+| JSON bridge | require the number per edge (SB13 to SB17), SB19 | nothing; today it ignores the two properties | SB19 |
+| `vor` | SB18, SB19, SB24 (implemented in vor#34) | nothing; without that change it ignores the two properties | SB19 |
+| `forseti` bridge | SB18, SB19, SB20, SB24; today it refuses a `DDEATH` and ends the session as `session-ambiguous` when an `NBIRTH` repeats the `bdSeq` without an `NCMD` | nothing; today it ignores the two properties | SB19 and SB20 |
+
+On 2026-12-31, a comparison of the same input with and without the two properties showed that the birth number alone changed no output of the JSON bridge or the `forseti` bridge: 301,864 messages for the JSON bridge and 234,438 frames for the `forseti` bridge, with 0 differences. The comparison did not cover a `DDEATH`, a JSON bridge input that carries the Q-wire v2 properties at the same time, or a real broker.
 
 ## Rollout order
 
-1. Deploy the consumers. They still accept messages without numbers.
-2. Deploy Muninn with this file.
-3. For each edge, set the JSON bridge to require the number.
+1. Muninn sends the birth number. This does not wait for the consumers.
+2. Deploy SB19 in all consumers and SB20 in the `forseti` bridge.
+3. Muninn sends `DDEATH`, the birth after the device returns (SB12), and births on its own (SB8).
+4. For each edge, set the JSON bridge to require the number. The edge must send the number and answer a Rebirth request (SB7).
 
-To go back, take the setting of step 3 back first, then Muninn, then the consumers.
+Going back is the reverse: first take back the setting of step 4, then stop the messages of step 3 in Muninn, then take back the consumer changes of step 2, and last stop sending the birth number of step 1. A consumer that lacks SB19 or SB20 must not run while Muninn still sends the messages of step 3. Muninn must not stop sending the number of step 1 while an edge is set to require it.
 
 ## Contract tests
 
@@ -92,6 +95,7 @@ To go back, take the setting of step 3 back first, then Muninn, then the consume
 | --- | --- |
 | New store, then a process restart | The first number is 1; the restart skips one number. |
 | First start, reconnect, Rebirth, own birth | Each `NBIRTH` has a larger number, and all messages after it carry it. |
+| The clock gives the same time for two births of one connection, or goes back to a time already used | Muninn waits, and the two `NBIRTH`s carry different payload timestamps, each the real time of sending. |
 | Process killed between the write and the publish | The number is not used again; the next is larger. |
 | Store deleted | New `birth_stream`, alarm, and collection goes on. |
 | Store not writable, then writable again | New `birth_stream` in memory, alarm, and collection goes on. Then the same stream is stored. |
