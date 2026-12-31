@@ -47,3 +47,4 @@ The test `QWireEventCasesTest` in Muninn encodes and decodes every message with 
 - What Muninn does with OPC UA notifications (E11 to E17): a missing notification, a failed store, a replaced subscription. These are tests of Muninn itself.
 - How `forseti` assigns a result to a vehicle.
 - Several edge nodes or sessions, and the order of births and deaths.
+- The birth number and the `DDEATH` (`q-wire-session.md`, E35, E36). No message in this file carries a birth number. A consumer that does not require the number judges every case as written (SB18).
