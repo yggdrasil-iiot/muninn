@@ -25,8 +25,8 @@ import org.eclipse.tahu.message.model.SparkplugBPayload;
  *
  * <p>One thread decides everything, as in {@link EdgeSession}. Only connecting (which blocks) runs on a
  * second thread, and it reports back through the queue. Every connection attempt has a generation; a
- * signal of an earlier one is dropped. Each CONNECT is a new clean session with the next {@code bdSeq},
- * a new Will and a new birth.
+ * signal of an earlier one is dropped. Each CONNECT is a new clean session with the next {@code bdSeq}
+ * of {@link SessionNumbers}, a new Will and a new birth.
  *
  * <p>A live sample goes to disk, then to the broker. Which samples are sent again:
  * <ul>
@@ -104,7 +104,7 @@ final class ReconnectSession {
     private record Connected() {
     }
 
-    private record ConnectFailed(String cause) {
+    private record ConnectFailed(String cause, boolean sent) {
     }
 
     private static final long START = System.nanoTime();
@@ -124,6 +124,9 @@ final class ReconnectSession {
     private final String edge;
     private final Options o;
     private final SampleStore store;
+    private final SessionNumbers numbers;
+    /** Replaced only by tests, before the session starts. */
+    BirthClock clock = new BirthClock(System::currentTimeMillis);
     private final BlockingQueue<Signal> queue = new LinkedBlockingQueue<>();
     private final ExecutorService connector = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "mqtt-connect");
@@ -139,7 +142,10 @@ final class ReconnectSession {
     private volatile State state = State.BACKOFF;
     private Link link;
     private int generation;
-    private int bdSeq = -1;
+    private int bdSeq;
+    /** Whether the current CONNECT attempt has not reported how it ended. */
+    private boolean connecting;
+    private SessionNumbers.BirthNumber number;
     private long seq;
     private boolean hostOnline;
     private long lastOnline = Long.MIN_VALUE;
@@ -173,20 +179,23 @@ final class ReconnectSession {
 
     /** A session of event records; {@code o.periodMs()} is how often they are taken over. */
     ReconnectSession(LinkFactory links, EdgeSession.Verifier verifier, EventSource source, String group, String edge,
-            EdgeSession.Birth first, SampleStore store, Options options) throws ProvenanceException {
+            EdgeSession.Birth first, SampleStore store, SessionNumbers numbers, Options options)
+            throws ProvenanceException {
         this(links, verifier, null, java.util.Objects.requireNonNull(source), group, edge, first,
-                java.util.Objects.requireNonNull(store), options);
+                java.util.Objects.requireNonNull(store), numbers, options);
     }
 
     /** @param store null to number the samples only */
     ReconnectSession(LinkFactory links, EdgeSession.Verifier verifier, EdgeSession.Sampler sampler, String group,
-            String edge, EdgeSession.Birth first, SampleStore store, Options options) throws ProvenanceException {
-        this(links, verifier, sampler, null, group, edge, first, store, options);
+            String edge, EdgeSession.Birth first, SampleStore store, SessionNumbers numbers, Options options)
+            throws ProvenanceException {
+        this(links, verifier, sampler, null, group, edge, first, store, numbers, options);
     }
 
     private ReconnectSession(LinkFactory links, EdgeSession.Verifier verifier, EdgeSession.Sampler sampler,
-            EventSource source, String group, String edge, EdgeSession.Birth first, SampleStore store, Options options)
-            throws ProvenanceException {
+            EventSource source, String group, String edge, EdgeSession.Birth first, SampleStore store,
+            SessionNumbers numbers, Options options) throws ProvenanceException {
+        this.numbers = numbers;
         if (first.device() == null) {
             throw new IllegalArgumentException("sample numbers need a device");
         }
@@ -271,7 +280,12 @@ final class ReconnectSession {
             throw e;
         } finally {
             connector.shutdown();
-            connector.awaitTermination(2, TimeUnit.SECONDS);
+            connector.awaitTermination(2, TimeUnit.SECONDS);   // an attempt that is still open then counts as sent
+            for (Signal s; (s = queue.poll()) != null;) {
+                if (connecting && s.generation() == generation && s.what() instanceof ConnectFailed f && !f.sent()) {
+                    numbers.bdSeqNotSent();   // the session ended before it looked
+                }
+            }
             if (store != null) {
                 try {
                     store.saveConfirmed();
@@ -291,6 +305,7 @@ final class ReconnectSession {
         if (s.generation() != generation || state == State.BACKOFF) {
             return null;
         }
+        connecting &= !(s.what() instanceof Connected || s.what() instanceof ConnectFailed);
         if (s.what() instanceof byte[] confirmation) {
             confirmed(confirmation, s.at());
         } else if (s.what() instanceof Connected) {
@@ -300,6 +315,9 @@ final class ReconnectSession {
                 return birth(true);
             }
         } else if (s.what() instanceof ConnectFailed f) {
+            if (!f.sent()) {
+                numbers.bdSeqNotSent();
+            }
             backOff("connect failed: " + f.cause());
         } else if (s.what() instanceof EdgeSession.ConnectionLost lost) {
             broken("connection lost: " + lost.cause(), s.at());
@@ -326,12 +344,9 @@ final class ReconnectSession {
         generation++;
         state = State.CONNECTING;
         hostOnline = false;
-        try {
-            bdSeq = store != null ? store.nextBdSeq() : (bdSeq + 1) % 256;
-        } catch (IOException e) {
-            bdSeq = (bdSeq + 1) % 256;
-            log("bdSeq " + bdSeq + " not saved: " + e.getMessage());
-        }
+        bdSeq = numbers.nextBdSeq();
+        connecting = true;
+        clock.connected();
         int g = generation;
         byte[] will = encode(SparkplugCodec.buildNdeath(bdSeq));
         Link l = links.open(e -> queue.add(new Signal(g, e)), c -> queue.add(new Signal(g, c)));
@@ -349,7 +364,8 @@ final class ReconnectSession {
                 queue.add(new Signal(g, new Connected()));
             } catch (Exception e) {
                 l.abandon();
-                queue.add(new Signal(g, new ConnectFailed(String.valueOf(e.getMessage()))));
+                queue.add(new Signal(g, new ConnectFailed(String.valueOf(e.getMessage()),
+                        !(e instanceof EdgeSession.NotSent))));
             }
         });
     }
@@ -376,13 +392,16 @@ final class ReconnectSession {
         log(why + "; next attempt in " + w + " ms");
     }
 
-    /** Ends the session in order and starts a new one at once, with the next bdSeq. */
+    /** Ends the session in order and starts a new one at once, with the next bdSeq; a link that fails here is waited for (SB9). */
     private void restart(String why, long at) throws Exception {
         log(why + "; new session");
         owe(at);
         forgetReplay();
-        close();
-        beginConnect();
+        if (close()) {
+            beginConnect();
+        } else {
+            backOff("the connection failed at its end");
+        }
     }
 
     private void stop() {
@@ -399,13 +418,15 @@ final class ReconnectSession {
     }
 
     /** NDEATH and disconnect; a link that does not take them is dropped, and its Will says the same. */
-    private void close() {
+    private boolean close() {
         try {
             link.publish(topic("NDEATH", null), encode(SparkplugCodec.buildNdeath(bdSeq)), 1);
             link.disconnect();
+            return true;
         } catch (Exception e) {
             log("no orderly disconnect: " + e.getMessage());
             connector.execute(link::abandon);
+            return false;
         }
     }
 
@@ -421,6 +442,7 @@ final class ReconnectSession {
 
     /** @param connected a new connection (which owes a replay), not a rebirth asked for by NCMD */
     private Integer birth(boolean connected) throws Exception {
+        SessionNumbers.BirthNumber n;
         try {
             EdgeSession.Birth b = verifier.verify();
             if (b.device() == null) {
@@ -431,6 +453,10 @@ final class ReconnectSession {
                 throw new ProvenanceException("the hierarchy moved this instance from device " + device + " to "
                         + b.device());
             }
+            n = numbers.nextBirth();
+            if (n != null && b.definition().members().isEmpty()) {
+                throw new ProvenanceException("the definition has no members, so no data could carry a birth number");
+            }
             use(b);
         } catch (ProvenanceException e) {
             System.err.println("[MUNINN] refuse: " + e.getMessage());
@@ -440,11 +466,16 @@ final class ReconnectSession {
         }
         List<SampledMember> now = source == null ? sample() : null;
         long at = mono();
+        if (n != null && now != null && now.isEmpty()) {
+            broken("no birth: the instance has no member of the definition", at);
+            return null;
+        }
         try {
+            number = n;
             seq = 0;
-            bornAt = System.currentTimeMillis();
+            bornAt = clock.next();
             link.publish(topic("NBIRTH", null),
-                    encode(SparkplugCodec.buildSessionNbirth(birth.definitionBytes(), bdSeq)), 0);
+                    encode(SparkplugCodec.buildSessionNbirth(birth.definitionBytes(), bdSeq, bornAt)), 0);
             link.publish(topic("DBIRTH", birth.device()), encode(source == null
                     ? SparkplugCodec.buildDbirth(now, nextSeq())
                     : SparkplugCodec.buildJoiningDbirth(source.birth(bornAt), nextSeq())), 0);
@@ -779,8 +810,10 @@ final class ReconnectSession {
         return device == null ? MqttPublisher.topic(group, type, edge) : MqttPublisher.topic(group, type, edge, device);
     }
 
-    private static byte[] encode(SparkplugBPayload p) throws Exception {
-        return new SparkplugBPayloadEncoder().getBytes(p, false);
+    /** Every message but the NDEATH, whose Will is registered before the birth, says which birth it belongs to. */
+    private byte[] encode(SparkplugBPayload p) throws Exception {
+        boolean death = p.getSeq() == null;
+        return new SparkplugBPayloadEncoder().getBytes(death ? p : SparkplugCodec.numbered(p, number), false);
     }
 
     /** Milliseconds since this class was loaded; {@code nanoTime} itself may be negative. */

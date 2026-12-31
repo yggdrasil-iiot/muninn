@@ -140,8 +140,6 @@ class SampleStoreTest {
             for (int i = 0; i < 5; i++) {
                 s.append(record(S, i, 100 + i), i);
             }
-            assertEquals(0, s.nextBdSeq());
-            assertEquals(1, s.nextBdSeq());
             s.replayFrom(3, S, 5);
             assertEquals(3, s.replayFrom());
             assertTrue(s.confirm(S, List.of(new long[] {0, 1})));
@@ -153,7 +151,6 @@ class SampleStoreTest {
             assertEquals(record(S, 4, 104), s.read(s.entries().get(4)));
             assertEquals(3, s.replayFrom());
             assertEquals(List.of(true, true, false, false, false), s.entries().stream().map(e -> e.confirmed).toList());
-            assertEquals(2, s.nextBdSeq());
             s.clearReplayFrom();
         }
         try (SampleStore s = open()) {
@@ -184,16 +181,6 @@ class SampleStoreTest {
         assertTrue(SampleStore.check(dir).clean());
         Files.write(segments().get(0), new byte[] {1, 2, 3}, StandardOpenOption.APPEND);
         assertFalse(SampleStore.check(dir).clean(), "an incomplete place may have held a record");
-    }
-
-    @Test
-    void bdSeqWrapsAfter255() throws Exception {
-        try (SampleStore s = open()) {
-            for (int i = 0; i < 256; i++) {
-                assertEquals(i, s.nextBdSeq());
-            }
-            assertEquals(0, s.nextBdSeq());
-        }
     }
 
     @Test

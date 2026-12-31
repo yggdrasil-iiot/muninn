@@ -7,6 +7,7 @@ import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -28,7 +29,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
  * The samples Muninn keeps on disk so that it can send them again. One process owns the directory:
  * <pre>
  *   lock           held while open
- *   meta.json      owner, bdSeq, where the next replay starts, confirmed numbers; replaced atomically
+ *   meta.json      owner, where the next replay starts, confirmed numbers; replaced atomically
  *   segments/      append-only files: a magic line, then per record a length, a CRC-32 and the bytes
  * </pre>
  * A record is on disk ({@code fsync}) when {@link #append} returns. Nothing received from outside
@@ -506,10 +507,8 @@ final class SampleStore implements AutoCloseable {
         }
     }
 
-    /** The bdSeq of the next CONNECT, on disk before it is used so that a restart does not repeat it. */
-    int nextBdSeq() throws IOException {
-        bdSeq = (bdSeq + 1) % 256;
-        writeMeta();
+    /** The last {@code bdSeq} an earlier version kept here, or -1; {@link SessionNumbers} goes on from it. */
+    int lastBdSeq() {
         return bdSeq;
     }
 
@@ -586,11 +585,24 @@ final class SampleStore implements AutoCloseable {
     }
 
     /** Makes a new or renamed file survive a power cut where the platform allows it; Windows does not. */
-    private static void syncDirectory(Path d) {
-        try (FileChannel c = FileChannel.open(d, StandardOpenOption.READ)) {
-            c.force(true);
+    static void syncDirectory(Path d) {
+        try {
+            forceDirectory(d);
         } catch (IOException ignored) {
-            // Windows refuses to open a directory.
+            // the file itself is on disk
+        }
+    }
+
+    /** As {@link #syncDirectory}, but only a directory that may not be opened is no error: Windows refuses all of them. */
+    static void forceDirectory(Path d) throws IOException {
+        FileChannel c;
+        try {
+            c = FileChannel.open(d, StandardOpenOption.READ);
+        } catch (AccessDeniedException e) {
+            return;
+        }
+        try (c) {
+            c.force(true);
         }
     }
 

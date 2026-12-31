@@ -53,7 +53,8 @@ class JoiningSessionTest {
             EdgeSession.Birth birth = new EdgeSession.Birth(definition, DefinitionJson.fromBytes(definition), "d");
             SampleStore store = SampleStore.open(dir, "g", "e", "d", storeLimit, 1_000_000_000L);
             session = new ReconnectSession(broker, () -> birth, new JoiningRecords(config(options), queue), "g", "e",
-                    birth, store, new ReconnectSession.Options(10, 0, "host", 60_000, 100, 300, 20, 80, 60_000, 200));
+                    birth, store, SessionNumbers.inMemory(true),
+                    new ReconnectSession.Options(10, 0, "host", 60_000, 100, 300, 20, 80, 60_000, 200));
             thread = new Thread(() -> {
                 try (store) {
                     end.set(session.run());
@@ -169,8 +170,13 @@ class JoiningSessionTest {
         assertEquals(UDT.members().size() + 6, ms.size());
         for (QWireEventCasesTest.M m : ms) {
             assertTrue(m.missing() && m.time() != null, m.name());
+            for (String key : List.of("birth_stream", "birth_seq")) {
+                assertEquals(m == ms.get(0), m.props().containsKey(key), m.name());
+            }
+            Map<String, QWireEventCasesTest.P> props = new java.util.HashMap<>(m.props());
+            props.keySet().removeAll(List.of("birth_stream", "birth_seq"));   // on metric 0
             assertEquals(Map.of("record_kind", new QWireEventCasesTest.P("String", "declaration"),
-                    "missing_reason", new QWireEventCasesTest.P("String", "no-record")), m.props(), m.name());
+                    "missing_reason", new QWireEventCasesTest.P("String", "no-record")), props, m.name());
         }
     }
 

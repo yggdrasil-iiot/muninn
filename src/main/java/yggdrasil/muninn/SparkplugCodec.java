@@ -66,6 +66,10 @@ public final class SparkplugCodec {
     public static final String SAMPLE_SEQ = "sample_seq";
     public static final String DEFINITION_SHA256 = "definition_sha256";
 
+    /** Which NBIRTH a message belongs to ({@code docs/contracts/q-wire-session.md}): String and Int64, metric 0 only. */
+    public static final String BIRTH_STREAM = "birth_stream";
+    public static final String BIRTH_SEQ = "birth_seq";
+
     /** Q-wire event v2 ({@code docs/contracts/q-wire-event-v2.md}): what kind of record the metric belongs to. */
     static final String RECORD_KIND = "record_kind";
 
@@ -100,7 +104,11 @@ public final class SparkplugCodec {
      * both required by Sparkplug 3.0 for a node that keeps its session.
      */
     public static SparkplugBPayload buildSessionNbirth(byte[] defBytes, long bdSeq) throws Exception {
-        return new SparkplugBPayloadBuilder().setTimestamp(new Date()).setSeq(0L)
+        return buildSessionNbirth(defBytes, bdSeq, System.currentTimeMillis());
+    }
+
+    static SparkplugBPayload buildSessionNbirth(byte[] defBytes, long bdSeq, long at) throws Exception {
+        return new SparkplugBPayloadBuilder().setTimestamp(new Date(at)).setSeq(0L)
                 .addMetric(new MetricBuilder(GOVERNED_DEFINITION, MetricDataType.Bytes, defBytes).createMetric())
                 .addMetric(new MetricBuilder(BD_SEQ, MetricDataType.Int64, bdSeq).createMetric())
                 .addMetric(new MetricBuilder(REBIRTH, MetricDataType.Boolean, false).createMetric())
@@ -180,6 +188,27 @@ public final class SparkplugCodec {
                 m.setHistorical(true);
             }
         }
+        return p;
+    }
+
+    /**
+     * Puts the birth number on metric 0 (SB4), so call it once the metrics have their final order.
+     *
+     * @param n null leaves the payload as it is
+     */
+    static SparkplugBPayload numbered(SparkplugBPayload p, SessionNumbers.BirthNumber n) throws Exception {
+        if (n == null) {
+            return p;
+        }
+        if (p.getMetrics().isEmpty()) {
+            throw new IllegalArgumentException("a message without a metric cannot carry a birth number");
+        }
+        Metric m = p.getMetrics().get(0);
+        if (m.getProperties() == null) {
+            m.setProperties(new PropertySet());
+        }
+        m.getProperties().setProperty(BIRTH_STREAM, new PropertyValue<>(PropertyDataType.String, n.stream()));
+        m.getProperties().setProperty(BIRTH_SEQ, new PropertyValue<>(PropertyDataType.Int64, n.seq()));
         return p;
     }
 

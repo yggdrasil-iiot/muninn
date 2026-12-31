@@ -88,6 +88,17 @@ public final class MuninnConsumer implements MqttCallback {
         return b.toString();
     }
 
+    /** {@code [OBSERVE] birth <type> <stream>/<seq>} when the first metric carries a birth number, else null. */
+    static String birthNumberLine(String type, SparkplugBPayload payload) {
+        PropertySet p = payload.getMetrics().isEmpty() ? null : payload.getMetrics().get(0).getProperties();
+        if (p == null || p.getPropertyValue(SparkplugCodec.BIRTH_SEQ) == null
+                || p.getPropertyValue(SparkplugCodec.BIRTH_STREAM) == null) {
+            return null;
+        }
+        return "[OBSERVE] birth " + type + " " + p.getPropertyValue(SparkplugCodec.BIRTH_STREAM).getValue() + "/"
+                + p.getPropertyValue(SparkplugCodec.BIRTH_SEQ).getValue();
+    }
+
     /** Renders an NDATA metric as {@code name=value} for the gate's value assertion. */
     static String valueLine(Metric metric) {
         return metric.getName() + "=" + metric.getValue();
@@ -138,6 +149,10 @@ public final class MuninnConsumer implements MqttCallback {
         }
 
         System.out.println(sessionLine(type, payload));
+        String number = birthNumberLine(type, payload);
+        if (number != null) {
+            System.out.println(number);
+        }
         System.out.flush();
 
         if (type.equals("NBIRTH")) {

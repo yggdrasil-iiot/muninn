@@ -63,6 +63,7 @@
 #            exit 1, no second NBIRTH.
 #   REBIRTH-REVOKED: the grant removed under a live signed session -> the rebirth is refused, NDEATH,
 #            exit 1, no second NBIRTH.
+#   RESTART: started again with the numbers of the killed session -> bdSeq 1, also with --birth-number.
 #   WILL   : the session process is killed -> the broker delivers its Will NDEATH bdSeq 0.
 #   HOST   : --primary-host -> no birth until STATE online; an older offline is ignored; offline ->
 #            NDEATH; online again -> NBIRTH with bdSeq 1.
@@ -835,10 +836,18 @@ pass "exit 0; the other head version 2 attested"
 # ---------------------------------------------------------------------------
 # Session cases (feed --session). The observer logs one '[OBSERVE] <type> seq=.. bdSeq=..' line per
 # message; each case starts its own observer and kills it afterwards.
+# Every session starts with numbers of its own (bdSeq 0), so no case depends on an earlier one or on ~/.muninn.
+SESSION_N=0
+session_store() {  # sets SESSION_STORE to a new directory
+  SESSION_N=$((SESSION_N + 1))
+  SESSION_STORE="$(cygpath -m "$(pwd)/$WORK")/session-$SESSION_N"
+}
+
 session_feed() {  # $1=registry dir  $@=extra flags; runs in the background, sets FEED_JOB
   local reg="$1"; shift
+  session_store
   java -jar "$MUNINN_JAR_WIN" feed "$reg" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-    "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}" "$@" > "$WORK/out/feed.log" 2>&1 &
+    "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}" --session-store "$SESSION_STORE" "$@" > "$WORK/out/feed.log" 2>&1 &
   FEED_JOB=$!
 }
 
@@ -849,9 +858,10 @@ host() {
 # ---------------------------------------------------------------------------
 case_start SESSION "--session 300 --max-cycles 4 -> NBIRTH seq 0, NDATA seq 1..4, NDEATH"
 start_session_observer session
+session_store
 set +e
 java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}" --session 300 --max-cycles 4
+  "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}" --session-store "$SESSION_STORE" --session 300 --max-cycles 4
 code=$?
 set -e
 [ "$code" -eq 0 ] || fail "session returned $code — expected 0"
@@ -909,8 +919,9 @@ REVOKED_RE="attestation refused: policy does not grant '$B2_PUBLISHER' publish o
 
 case_start REBIRTH-REVOKED "publish grant removed under a live signed session -> rebirth refused, NDEATH, exit 1"
 signed_session() {  # $@=extra flags; signed recipe, no allow flag; runs in the background, sets FEED_JOB
+  session_store
   java -jar "$MUNINN_JAR_WIN" feed "$SREG_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-    "$MQTT_URL" "$GROUP" "$EDGE" "$@" > "$WORK/out/feed.log" 2>&1 &
+    "$MQTT_URL" "$GROUP" "$EDGE" --session-store "$SESSION_STORE" "$@" > "$WORK/out/feed.log" 2>&1 &
   FEED_JOB=$!
 }
 start_session_observer rebirth-revoked
@@ -951,9 +962,10 @@ case_start M2-03/restored-session "grant and head version 2 restored -> new sess
 cp "$HEAD_V2_ATT" "$HEAD_ATT"
 case_inputs "$POLICY" "$HEAD_ATT" "$FLOOR" "$SREG/recipe/$REF/$VERSION"
 [ "$(msg_count)" -eq 0 ] || fail "the observer saw $(msg_count) messages before the restored session"
+session_store
 set +e
 java -jar "$MUNINN_JAR_WIN" feed "$SREG_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
-  "$MQTT_URL" "$GROUP" "$EDGE" "${SIG_HIER[@]}" --hierarchy-floor "$FLOOR_WIN" --session 300 --max-cycles 3 \
+  "$MQTT_URL" "$GROUP" "$EDGE" "${SIG_HIER[@]}" --hierarchy-floor "$FLOOR_WIN" --session-store "$SESSION_STORE" --session 300 --max-cycles 3 \
   > "$WORK/out/restored.log" 2>&1
 code=$?
 set -e
@@ -983,6 +995,26 @@ kill_by_mainclass "$MUNINN_JAR_WIN feed"
 wait_log "^\[OBSERVE\] NDEATH bdSeq=0$" "will: broker did not deliver the Will NDEATH"
 kill_by_mainclass "$MUNINN_JAR_WIN observe"
 pass "forced kill -> Will NDEATH bdSeq 0 from the broker"
+
+# ---------------------------------------------------------------------------
+case_start RESTART "the killed session starts again with its numbers -> the next bdSeq, not 0"
+start_session_observer restart
+set +e
+java -jar "$MUNINN_JAR_WIN" feed "$REGISTRY_WIN" "$REF" "$VERSION" "$ENDPOINT" "$NS_URI" "$INSTANCE" \
+  "$MQTT_URL" "$GROUP" "$EDGE" "${UNSIGNED[@]}" --session-store "$SESSION_STORE" --birth-number \
+  --session 300 --max-cycles 2
+code=$?
+set -e
+[ "$code" -eq 0 ] || fail "restart: session returned $code — expected 0"
+wait_log "^\[OBSERVE\] NDEATH bdSeq=1$" "restart: no NDEATH bdSeq=1"
+grep -q "^\[OBSERVE\] NBIRTH seq=0 bdSeq=1$" "$OBS_LOG" || fail "restart: no NBIRTH with the next bdSeq"
+numbers="$(sed -n 's/^\[OBSERVE\] birth \([A-Z]*\) /\1 /p' "$OBS_LOG" | tr -d '\r')"
+[ "$(printf '%s\n' "$numbers" | cut -d' ' -f1 | tr '\n' ' ')" = "NBIRTH NDATA NDATA " ] \
+  || fail "restart: expected a birth number on NBIRTH and both NDATA and on nothing else, got: $numbers"
+[ "$(printf '%s\n' "$numbers" | cut -d' ' -f2 | sort -u | wc -l)" -eq 1 ] || fail "restart: more than one birth number: $numbers"
+cmp -s "$WORK/out/birth-restart.bin" "$CANON" || fail "restart: a birth number changed the governed definition bytes"
+kill_by_mainclass "$MUNINN_JAR_WIN observe"
+pass "bdSeq goes on after a kill; NBIRTH and data carry one birth number, NDEATH none; the definition bytes stay byte-identical"
 
 # ---------------------------------------------------------------------------
 case_start HOST "--primary-host -> birth waits for online; offline -> NDEATH, next bdSeq"

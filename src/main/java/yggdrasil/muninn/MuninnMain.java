@@ -28,6 +28,7 @@ import org.eclipse.tahu.message.model.MetricDataType;
  *           &lt;mqttUrl&gt; &lt;group&gt; &lt;edge&gt; [--inject-bogus &lt;member&gt;]
  *           [--hierarchy &lt;mappingsDir&gt; &lt;stream&gt; &lt;equipmentInstanceId&gt;]
  *           [--session &lt;periodMs&gt; [--max-cycles N] [--primary-host &lt;hostId&gt;]
+ *            [--session-store &lt;dir&gt;] [--birth-number]
  *            [--reconnect [--keepalive &lt;s&gt;] [--detect-margin &lt;duration&gt;]
  *             [--store &lt;dir&gt; --store-max-bytes N --store-max-age &lt;duration&gt; [--replay-batch N]
  *              [--confirm [--confirm-retry &lt;duration&gt;]]]]]
@@ -111,6 +112,8 @@ public final class MuninnMain {
         String primaryHost = null;
         ReconnectFlags reconnect = new ReconnectFlags();
         Path joining = null;
+        Path sessionStore = null;
+        boolean birthNumber = false;
         boolean requireAll = false;
         boolean allowUnsignedRecipe = false;
         boolean allowUnsignedHierarchy = false;
@@ -128,6 +131,10 @@ public final class MuninnMain {
                 maxCycles = Integer.parseInt(args[++i]);
             } else if ("--primary-host".equals(args[i]) && i + 1 < args.length) {
                 primaryHost = args[++i];
+            } else if ("--session-store".equals(args[i]) && i + 1 < args.length) {
+                sessionStore = Path.of(args[++i]);
+            } else if ("--birth-number".equals(args[i])) {
+                birthNumber = true;
             } else if ("--joining-results".equals(args[i]) && i + 1 < args.length) {
                 joining = Path.of(args[++i]);
             } else if (ReconnectFlags.takes(args[i])) {
@@ -200,15 +207,15 @@ public final class MuninnMain {
             }
         }
 
-        if (sessionPeriod <= 0 && (maxCycles != 0 || primaryHost != null)) {
-            System.err.println("--max-cycles and --primary-host need --session");
+        if (sessionPeriod <= 0 && (maxCycles != 0 || primaryHost != null || sessionStore != null || birthNumber)) {
+            System.err.println("--max-cycles, --primary-host, --session-store and --birth-number need --session");
             usage();
             System.exit(2);
         }
         if (sessionPeriod > 0) {
             System.exit(session(registryDir, ref, version, hierarchy, floor, opcEndpoint, nsUri, instanceNodeIdent,
                     mqttUrl, group, edge, injectBogus, sessionPeriod, maxCycles, primaryHost, requireRecipe,
-                    requireHierarchy, reconnect, joining));
+                    requireHierarchy, reconnect, joining, new Numbers(sessionStore, birthNumber)));
         }
 
         // 2. Re-parse the governed contract from the verified bytes.
@@ -270,6 +277,17 @@ public final class MuninnMain {
         System.exit(0);
     }
 
+    /** {@code --session-store} (null: the default directory) and {@code --birth-number}. */
+    record Numbers(Path dir, boolean births) {
+
+        /** @param samples the store of the samples, whose directory is then the default, or null */
+        SessionNumbers open(String group, String edge, Path samplesDir, SampleStore samples) throws Exception {
+            Path d = dir != null ? dir
+                    : samplesDir != null ? samplesDir.resolve("session") : SessionNumbers.defaultDirectory(group, edge);
+            return SessionNumbers.open(d, group, edge, births, samples == null ? -1 : samples.lastBdSeq());
+        }
+    }
+
     /**
      * {@code feed --session}: the inputs already verified once (refusal before any connect); the
      * session verifies them again at every (re)birth. Ctrl-C or a stop signal ends it with NDEATH.
@@ -277,12 +295,13 @@ public final class MuninnMain {
     private static int session(String registryDir, String ref, String version, String[] hierarchy, Path floor,
             String opcEndpoint, String nsUri, String instanceNodeIdent, String mqttUrl, String group,
             String edge, String injectBogus, long periodMs, int maxCycles, String primaryHost,
-            boolean requireRecipe, boolean requireHierarchy, ReconnectFlags reconnect, Path joining)
+            boolean requireRecipe, boolean requireHierarchy, ReconnectFlags reconnect, Path joining, Numbers stored)
             throws Exception {
         EdgeSession.Verifier verifier = birthVerifier(Path.of(registryDir), ref, version, hierarchy, floor,
                 requireRecipe, requireHierarchy);
         if (joining != null) {
-            return joining(verifier, opcEndpoint, mqttUrl, group, edge, periodMs, primaryHost, reconnect, joining);
+            return joining(verifier, opcEndpoint, mqttUrl, group, edge, periodMs, primaryHost, reconnect, joining,
+                    stored);
         }
         OpcUaClient c = OpcUaClient.create(opcEndpoint);
         c.connect();
@@ -295,15 +314,16 @@ public final class MuninnMain {
         if (reconnect.on) {
             try {
                 return reconnecting(verifier, sampler, null, mqttUrl, group, edge, periodMs, maxCycles, primaryHost,
-                        reconnect);
+                        reconnect, stored);
             } finally {
                 c.disconnect();
             }
         }
 
         BlockingQueue<EdgeSession.Event> events = new LinkedBlockingQueue<>();
+        SessionNumbers numbers = stored.open(group, edge, null, null);
         EdgeSession session = new EdgeSession(new PahoTransport(mqttUrl, edge, events), verifier, sampler,
-                group, edge, primaryHost);
+                group, edge, primaryHost, numbers);
         CountDownLatch done = new CountDownLatch(1);
         Thread hook = shutdownStop(events, done);
         Runtime.getRuntime().addShutdownHook(hook);
@@ -313,6 +333,7 @@ public final class MuninnMain {
                     + (primaryHost == null ? "" : ", waiting for host " + primaryHost));
             code = session.run(events, periodMs, maxCycles);
         } finally {
+            numbers.close();
             done.countDown();
             c.disconnect();
         }
@@ -330,7 +351,8 @@ public final class MuninnMain {
      * joining controller has been checked. The process is an edge node of its own and sends no samples.
      */
     private static int joining(EdgeSession.Verifier verifier, String opcEndpoint, String mqttUrl, String group,
-            String edge, long periodMs, String primaryHost, ReconnectFlags reconnect, Path file) throws Exception {
+            String edge, long periodMs, String primaryHost, ReconnectFlags reconnect, Path file, Numbers stored)
+            throws Exception {
         JoiningConfig config;
         try {
             config = JoiningConfig.parse(Files.readAllBytes(file));
@@ -353,7 +375,7 @@ public final class MuninnMain {
         c.connect();
         try (JoiningIntake intake = new JoiningIntake(c, config, queue)) {
             return reconnecting(verifier, null, new JoiningRecords(config, queue), mqttUrl, group, edge, periodMs, 0,
-                    primaryHost, reconnect);
+                    primaryHost, reconnect, stored);
         } finally {
             c.disconnect();
         }
@@ -362,21 +384,22 @@ public final class MuninnMain {
     /** {@code feed --session --reconnect}: the session outlives its connections. */
     private static int reconnecting(EdgeSession.Verifier verifier, EdgeSession.Sampler sampler,
             ReconnectSession.EventSource source, String mqttUrl,
-            String group, String edge, long periodMs, int maxCycles, String primaryHost, ReconnectFlags f)
-            throws Exception {
+            String group, String edge, long periodMs, int maxCycles, String primaryHost, ReconnectFlags f,
+            Numbers stored) throws Exception {
         EdgeSession.Birth first = verifier.verify();
         CountDownLatch done = new CountDownLatch(1);
         Thread hook = null;
         int code;
         try (SampleStore store = f.store == null ? null
-                : SampleStore.open(f.store, group, edge, first.device(), f.storeMaxBytes, f.storeMaxAgeMs)) {
+                : SampleStore.open(f.store, group, edge, first.device(), f.storeMaxBytes, f.storeMaxAgeMs);
+                SessionNumbers numbers = stored.open(group, edge, f.store, store)) {
             ReconnectSession.LinkFactory links = (events, confirmations) -> new PahoTransport(mqttUrl, edge, events,
                     confirmations, f.keepAliveS, ReconnectFlags.PUBLISH_LIMIT_MS);
             ReconnectSession.Options options = ReconnectSession.Options.of(periodMs, maxCycles, primaryHost,
                     f.marginMs(), f.replayBatch, f.confirm ? f.confirmRetryMs : 0);
             ReconnectSession session = source == null
-                    ? new ReconnectSession(links, verifier, sampler, group, edge, first, store, options)
-                    : new ReconnectSession(links, verifier, source, group, edge, first, store, options);
+                    ? new ReconnectSession(links, verifier, sampler, group, edge, first, store, numbers, options)
+                    : new ReconnectSession(links, verifier, source, group, edge, first, store, numbers, options);
             hook = shutdownStop(session::requestStop, done);
             Runtime.getRuntime().addShutdownHook(hook);
             System.out.println("[MUNINN] session up: period " + periodMs + " ms, reconnecting, sample stream "
@@ -540,7 +563,7 @@ public final class MuninnMain {
                 + "[--hierarchy <mappingsDir> <stream> <equipmentInstanceId>] "
                 + "[--hierarchy-floor <file>] "
                 + "[--session <periodMs> [--max-cycles N] [--primary-host <hostId>] "
-                + ReconnectFlags.USAGE + " [--joining-results <intakeConfig>]] [--require-attestation] "
+                + "[--session-store <dir>] [--birth-number] " + ReconnectFlags.USAGE + " [--joining-results <intakeConfig>]] [--require-attestation] "
                 + "[--allow-unsigned-recipe] [--allow-unsigned-hierarchy]");
         System.err.println("  observe <mqttUrl> <group> <birthOutFile> <ndataOutFile> "
                 + "[--expect-ndata N] [--timeout-ms M] [--ndata-values <file>]");

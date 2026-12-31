@@ -10,7 +10,6 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class BrokerHangUpTest {
 
@@ -25,8 +24,72 @@ class BrokerHangUpTest {
                 assertThrows(MqttException.class, () -> transport.connect("t/will", new byte[0]));
                 transport.abandon();
             }
-            assertTrue(taken.get() >= 3, "connections taken: " + taken);
+            assertEquals(3, taken.get(), "one CONNECT for each bdSeq, no second try with MQTT 3.1");
             assertEquals(0, leftAfterAWhile("muninn-edge-" + edge));
+        }
+    }
+
+    /** Only an attempt that opened no connection says so; a broker that took one may have got the CONNECT. */
+    @Test
+    void aBrokerThatIsNotThereGetsNoConnect() throws Exception {
+        int free;
+        try (ServerSocket s = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            free = s.getLocalPort();
+        }
+        for (String broker : new String[] {"tcp://127.0.0.1:" + free, "tcp://no-such-host.invalid:1883"}) {
+            PahoTransport t = new PahoTransport(broker, "gone", new LinkedBlockingQueue<>());
+            assertThrows(EdgeSession.NotSent.class, () -> t.connect("t/will", new byte[0]), broker);
+            t.abandon();
+        }
+    }
+
+    /** An answer that breaks off inside is an answer: the broker has the CONNECT, so its bdSeq is used. */
+    @Test
+    void aBrokenAnswerIsNoConnectThatNeverLeft() throws Exception {
+        for (byte[] answer : new byte[][] {{0x20, 1, 0}, {0x20, 0}, {0x20, 2, 0}, {0x30, 1, 0}, {(byte) 0xf0, 0}}) {
+            try (ServerSocket server = new ServerSocket(0, 10, InetAddress.getLoopbackAddress())) {
+                AtomicInteger first = new AtomicInteger();
+                Thread t = new Thread(() -> {
+                    try (java.net.Socket s = server.accept()) {
+                        first.set(s.getInputStream().read());
+                        s.getOutputStream().write(answer);
+                        s.shutdownOutput();
+                        s.getInputStream().readAllBytes();
+                    } catch (Exception over) {
+                        // the client went away
+                    }
+                });
+                t.setDaemon(true);
+                t.start();
+                PahoTransport c = new PahoTransport("tcp://127.0.0.1:" + server.getLocalPort(), "broken", new LinkedBlockingQueue<>());
+                assertThrows(MqttException.class, () -> c.connect("t/will", new byte[0]), java.util.Arrays.toString(answer));
+                assertEquals(0x10, first.get(), "a CONNECT");
+                c.abandon();
+            }
+        }
+    }
+
+    /** The handshake comes before the CONNECT, so a broker that fails it got none. */
+    @Test
+    void aTlsHandshakeThatFailsSendsNoConnect() throws Exception {
+        for (boolean answers : new boolean[] {true, false}) {
+            try (ServerSocket server = new ServerSocket(0, 10, InetAddress.getLoopbackAddress())) {
+                Thread t = new Thread(() -> {
+                    try (java.net.Socket s = server.accept()) {
+                        if (answers) {
+                            s.getOutputStream().write("this is no TLS".getBytes());
+                            s.getInputStream().readNBytes(100);
+                        }
+                    } catch (Exception over) {
+                        // the client went away
+                    }
+                });
+                t.setDaemon(true);
+                t.start();
+                PahoTransport c = new PahoTransport("ssl://127.0.0.1:" + server.getLocalPort(), "tls", new LinkedBlockingQueue<>());
+                assertThrows(EdgeSession.NotSent.class, () -> c.connect("t/will", new byte[0]), "answers " + answers);
+                c.abandon();
+            }
         }
     }
 
