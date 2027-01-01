@@ -58,11 +58,13 @@ final class RegistryWatch implements AutoCloseable {
     private final ScheduledExecutorService timer =
             Executors.newSingleThreadScheduledExecutor(r -> daemon(r, "registry-timer"));
     /** Replaced only by tests, before {@link #start}. */
-    Supplier<Instant> now = Instant::now;
+    volatile Supplier<Instant> now = Instant::now;
     private Runnable news = () -> { };
 
     // Everything below is guarded by this.
     private EdgeSession.Birth latest;
+    /** What the session has: its last birth, or what it started with. */
+    private EdgeSession.Birth used;
     private String ended;
     private boolean closed;
     private boolean running;
@@ -85,6 +87,7 @@ final class RegistryWatch implements AutoCloseable {
     RegistryWatch(EdgeSession.Verifier verifier, EdgeSession.Birth first, Options options) {
         this.verifier = verifier;
         this.latest = Objects.requireNonNull(first);
+        this.used = first;
         this.o = options;
         this.grants = new GrantChecks(this, options, first.questions());
     }
@@ -122,6 +125,36 @@ final class RegistryWatch implements AutoCloseable {
         return latest;
     }
 
+    /** For the birth that begins now: what it takes is in use from here on, and what was before is not any more. */
+    synchronized EdgeSession.Birth useLatest() {
+        if (used != latest) {
+            boolean others = !attestations(used).equals(attestations(latest));
+            used = latest;
+            if (others) {
+                log("this birth goes over to the attestations verified last: " + ids(used));
+            }
+            grants.adopt(used.questions(), latest.questions());
+            checkExpiry();
+        }
+        return used;
+    }
+
+    /** The same once {@link #ready}, else null. */
+    synchronized EdgeSession.Birth useReady() {
+        return ready() == null ? null : useLatest();
+    }
+
+    private static String ids(EdgeSession.Birth b) {
+        return String.join(", ", b.questions().stream()
+                .map(q -> q.name() + " " + q.id().substring(0, Math.min(12, q.id().length()))).toList());
+    }
+
+    private static Set<String> attestations(EdgeSession.Birth b) {
+        Set<String> ids = new HashSet<>();
+        b.questions().forEach(q -> ids.add(q.id()));
+        return ids;
+    }
+
     /** Why the session has to end, or null. */
     synchronized String ended() {
         return ended;
@@ -149,8 +182,13 @@ final class RegistryWatch implements AutoCloseable {
      * waits for a limited time, and with something in doubt until that is over.
      */
     synchronized EdgeSession.Birth ready() {
-        return ended == null && !doubt && !grants.doubt() && (waited || answered && grants.answered())
+        return ended == null && trusted() && (waited || answered && grants.answered())
                 ? latest : null;
+    }
+
+    /** Nothing is in doubt; the tests ask as well. */
+    synchronized boolean trusted() {
+        return !doubt && !grants.doubt();
     }
 
     boolean over() {
@@ -250,7 +288,12 @@ final class RegistryWatch implements AutoCloseable {
         if (away.remove(what) && away.isEmpty()) {
             outage = -outage;
         }
-        return alarms.remove(what) != null;
+        return forget(what);
+    }
+
+    /** Whether there was such an alarm. */
+    boolean forget(String alarm) {
+        return alarms.remove(alarm) != null;
     }
 
     private void verified(EdgeSession.Birth b) {
@@ -265,17 +308,21 @@ final class RegistryWatch implements AutoCloseable {
             log("ALARM: the governed definition changed under the same version, from " + before.substring(0, 12) + " to "
                     + after.substring(0, 12) + "; used from the next birth");
         }
+        if (!attestations(latest).equals(attestations(b)) && !attestations(used).equals(attestations(b))) {
+            log("other attestations verified, used from the next birth; until then a key or grant removed from those in"
+                    + " use ends the session: " + ids(b));
+        }
         latest = b;
-        grants.adopt(b.questions());
+        grants.adopt(used.questions(), b.questions());
         checkExpiry();
     }
 
     private void unreadable(String why) {
-        cannotRead(REGISTRY, "registry cannot be read, going on with the last verified definition: " + why);
+        cannotRead(REGISTRY, REGISTRY, "registry cannot be read, going on with the last verified definition: " + why);
     }
 
-    void cannotRead(String what, String text) {
-        alarm(what, text);
+    void cannotRead(String what, String alarm, String text) {
+        alarm(alarm, text);
         if (away.add(what) && away.size() == 1) {
             outage = 1 - outage;
             int id = outage;
@@ -310,6 +357,13 @@ final class RegistryWatch implements AutoCloseable {
 
     /** The time of the attestation in use is known, so an unreadable registry does not hide that it is over. */
     private void checkExpiry() {
+        MappingAttestation.Head inUse = used.head();
+        if (inUse != null && !inUse.equals(latest.head()) && !now.get().isBefore(inUse.expires())) {
+            alarm("used", "the head attestation in use expired at " + inUse.expires()
+                    + "; the one verified since is used from the next birth, which a Rebirth request brings");
+        } else {
+            alarms.remove("used");
+        }
         MappingAttestation.Head head = latest.head();
         if (head == null) {
             return;

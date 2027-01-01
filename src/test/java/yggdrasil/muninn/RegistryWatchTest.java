@@ -379,6 +379,7 @@ class RegistryWatchTest {
         watch.connected();
         await("the new inputs", () -> watch.latest().definitionBytes()[0] == 2);
         await("the new question", () -> a.reads.get() == 3);
+        watch.useLatest();
         assertEquals(others + 1, other.reads.get(), "asked for the connection only");
         old.countDown();
         Thread.sleep(150);
@@ -401,6 +402,318 @@ class RegistryWatchTest {
         now = () -> birth(1, a.about("1"), other.about("" + n.incrementAndGet()));
         await("the end", () -> watch.ended() != null);
         assertTrue(n.get() > 3, "replaced in between");
+    }
+
+    /** Verified for the next birth, but the session still publishes under the first one. */
+    @Test
+    void aRevocationOfWhatIsInUseEndsItAfterOthersWereVerified() throws Exception {
+        Asked a = new Asked("a");
+        Asked b = new Asked("a");
+        start(birth(1, a.about("1")), 20, 5_000, 20, 0);
+        now = () -> birth(2, b.about("2"));
+        await("the new inputs", () -> watch.latest().definitionBytes()[0] == 2);
+        awaitMore(2);
+        a.answer = refuses("the key of the first is gone");
+        await("the end", () -> watch.ended() != null);
+        assertEquals("the key of the first is gone", watch.ended());
+    }
+
+    /** The other way round: once a birth took the second, only its approval counts. */
+    @Test
+    void afterTheBirthOnlyTheNewApprovalCounts() throws Exception {
+        Asked a = new Asked("a");
+        Asked b = new Asked("a");
+        start(birth(1, a.about("1")), 20, 5_000, 20, 0);
+        now = () -> birth(2, b.about("2"));
+        await("the new inputs", () -> watch.latest().definitionBytes()[0] == 2);
+        watch.useLatest();
+        a.answer = refuses("the key of the first is gone");
+        int from = b.reads.get();
+        await("more looks", () -> b.reads.get() > from + 8);
+        assertNull(watch.ended());
+        b.answer = refuses("the key of the second is gone");
+        await("the end", () -> watch.ended() != null);
+        assertEquals("the key of the second is gone", watch.ended());
+    }
+
+    /** The second was never used and is not offered any more; the first still is in use. */
+    @Test
+    void whatWasOnlyVerifiedInBetweenDoesNotCount() throws Exception {
+        Asked a = new Asked("a");
+        Asked b = new Asked("a");
+        Asked c = new Asked("a");
+        start(birth(1, a.about("1")), 20, 5_000, 20, 0);
+        now = () -> birth(2, b.about("2"));
+        await("the second", () -> watch.latest().definitionBytes()[0] == 2);
+        now = () -> birth(3, c.about("3"));
+        await("the third", () -> watch.latest().definitionBytes()[0] == 3);
+        b.answer = refuses("the key of the second is gone");
+        int from = c.reads.get();
+        await("more looks", () -> c.reads.get() > from + 8);
+        assertNull(watch.ended());
+        a.answer = refuses("the key of the first is gone");
+        await("the end", () -> watch.ended() != null);
+        assertEquals("the key of the first is gone", watch.ended());
+    }
+
+    /** Another definition under the same approval: asked about once, and its refusals go on over the birth. */
+    @Test
+    void theSameApprovalIsAskedAboutOnceAndKeepsItsCount() throws Exception {
+        Asked a = new Asked("a");
+        start(birth(1, a.about("1")), 60_000, 5_000, 150, 0);
+        a.answer = refuses("grant is gone");
+        now = () -> birth(2, a.about("1"));
+        watch.connected();
+        await("the new inputs", () -> watch.latest().definitionBytes()[0] == 2);
+        await("the first look", () -> a.reads.get() == 1);
+        watch.useLatest();
+        await("the end", () -> watch.ended() != null);
+        assertEquals(3, a.reads.get());
+    }
+
+    /** What the registry offers now passes, which says nothing about what is in use. */
+    @Test
+    void theNewApprovalClearsNoRefusalOfTheOldOne() throws Exception {
+        Asked a = new Asked("a");
+        Asked b = new Asked("a");
+        start(birth(1, a.about("1")), 60_000, 40, 100, 0);
+        a.answer = refuses("the key of the first is gone");
+        now = () -> birth(2, b.about("2"));
+        watch.connected();
+        await("the new inputs", () -> watch.latest().definitionBytes()[0] == 2);
+        await("the look at the new ones", () -> b.reads.get() == 1);
+        Thread.sleep(60);
+        assertNull(watch.useReady(), "the birth waits for the first as well, which stays in use");
+        await("the end", () -> watch.ended() != null);
+        assertEquals(3, a.reads.get());
+    }
+
+    @Test
+    void theNewApprovalIsCheckedBeforeItsBirth() throws Exception {
+        Asked a = new Asked("a");
+        Asked b = new Asked("a");
+        b.answer = refuses("the key of the second is gone");
+        start(birth(1, a.about("1")), 60_000, 5_000, 20, 0);
+        now = () -> birth(2, b.about("2"));
+        watch.connected();
+        await("the end", () -> watch.ended() != null);
+        assertEquals("the key of the second is gone", watch.ended());
+    }
+
+    /** Reads about approvals that came and went hang; what is in use is still looked at. */
+    @Test
+    void readsThatHangForOthersDoNotKeepFromReadingWhatIsInUse() throws Exception {
+        CountDownLatch never = new CountDownLatch(1);
+        Asked a = new Asked("a");
+        Asked others = new Asked("a");
+        others.answer = hangs(never, r -> { });
+        start(birth(1, a.about("1")), 30, 10, 10, 0);
+        AtomicInteger n = new AtomicInteger(1);
+        now = () -> birth(1, others.about("" + n.incrementAndGet()));
+        await("other approvals", () -> n.get() > 12);
+        assertEquals(2 * GrantChecks.MAX_READS, others.reads.get(), 1, "not ever more reads");
+        a.answer = refuses("grant is gone");
+        await("the end", () -> watch.ended() != null);
+        assertEquals("grant is gone", watch.ended());
+    }
+
+    /** The registry has a new proof, the session still has the old one. */
+    @Test
+    void theProofInUseThatIsOverIsTold() throws Exception {
+        java.io.ByteArrayOutputStream log = new java.io.ByteArrayOutputStream();
+        java.io.PrintStream out = System.out;
+        System.setOut(new java.io.PrintStream(log, true));
+        try {
+            start(birth(1, "d"), 20, 5_000, 20, 0);
+            MappingAttestation.Head head = new MappingAttestation.Head(2, "p", "a", Instant.EPOCH, EXPIRES.plusSeconds(90 * 86_400));
+            EdgeSession.Birth first = birth(1, "d");
+            now = () -> new EdgeSession.Birth(first.definitionBytes(), first.definition(), "d", head, List.of());
+            await("the new proof", () -> watch.latest().head().version() == 2);
+            watch.now = () -> EXPIRES;
+            await("the alarm", () -> log.toString().contains("the head attestation in use expired at " + EXPIRES));
+            assertFalse(log.toString().contains("a restart would be refused"), log.toString());
+            assertNull(watch.ended());
+            watch.useLatest();
+            log.reset();
+            awaitMore(3);
+            assertFalse(log.toString().contains("ALARM"), log.toString());
+        } finally {
+            System.setOut(out);
+        }
+    }
+
+    /** Refused twice before its birth: that count goes on. */
+    @Test
+    void theBirthKeepsTheCountOfWhatItTakes() throws Exception {
+        Asked a = new Asked("a");
+        Asked b = new Asked("a");
+        b.answer = refuses("the key of the second is gone");
+        start(birth(1, a.about("1")), 60_000, 5_000, 150, 0);
+        now = () -> birth(2, b.about("2"));
+        watch.connected();
+        await("two refusals", () -> b.reads.get() == 2);
+        assertEquals(2, watch.useLatest().definitionBytes()[0]);
+        await("the end", () -> watch.ended() != null);
+        assertEquals(3, b.reads.get());
+    }
+
+    /** Births take one approval after the other, and no read about any of them returns. */
+    @Test
+    void readsThatHangStayLimitedOverManyBirths() throws Exception {
+        CountDownLatch never = new CountDownLatch(1);
+        Asked a = new Asked("a");
+        a.answer = hangs(never, r -> { });
+        start(birth(1, a.about("1")), 20, 10, 10, 0);
+        AtomicInteger n = new AtomicInteger(1);
+        now = () -> birth(1, a.about("" + n.incrementAndGet()));
+        for (int i = 0; i < 20; i++) {
+            awaitMore(1);
+            watch.useLatest();
+        }
+        assertEquals(3 * GrantChecks.MAX_READS, a.reads.get());
+        a.answer = refuses("grant is gone");
+        EdgeSession.Birth last = watch.latest();
+        now = () -> last;
+        never.countDown();
+        await("the end", () -> watch.ended() != null);
+    }
+
+    /** What is in use can be read, none of the ones after it can: the time counts from the first of them. */
+    @Test
+    void theLimitGoesOnOverNewApprovals() throws Exception {
+        Asked a = new Asked("a");
+        Asked others = new Asked("a");
+        others.answer = AWAY;
+        start(birth(1, a.about("1")), 20, 5_000, 5, 500);
+        AtomicInteger n = new AtomicInteger(1);
+        now = () -> birth(1, others.about("" + n.incrementAndGet()));
+        await("the end", () -> watch.ended() != null);
+        assertTrue(watch.ended().contains("could not be read for 500 ms"), watch.ended());
+        assertTrue(n.get() > 5, "replaced in between");
+    }
+
+    @Test
+    void aNewApprovalThatCanBeReadEndsTheOutage() throws Exception {
+        Asked a = new Asked("a");
+        Asked b = new Asked("a");
+        a.answer = AWAY;
+        start(birth(1, a.about("1")), 20, 5_000, 5, 1_000);
+        await("the first look", () -> a.reads.get() > 0);
+        now = () -> birth(1, b.about("2"));
+        await("the new one", () -> b.reads.get() > 0);
+        watch.useLatest();
+        Thread.sleep(1_200);
+        assertNull(watch.ended());
+    }
+
+    /** It passed once, but at the last look it could not be read: the doubt about the one before stays. */
+    @Test
+    void theDoubtPassesOnToWhatCannotBeReadNow() throws Exception {
+        Asked a = new Asked("a");
+        Asked b = new Asked("a");
+        start(birth(1, a.about("1")), 30, 5_000, 60_000, 0);
+        now = () -> birth(2, b.about("2"));
+        await("a pass", () -> b.reads.get() > 1);
+        b.answer = AWAY;
+        int from = b.reads.get();
+        await("not readable", () -> b.reads.get() > from + 1);
+        a.answer = refuses("the key of the first is gone");
+        int looks = a.reads.get();
+        await("the refusal", () -> a.reads.get() > looks && !watch.trusted());
+        watch.useLatest();
+        assertFalse(watch.trusted());
+        b.answer = r -> { };
+        await("the pass", () -> watch.trusted());
+    }
+
+    /** The first read comes back long after the second one had no answer: that is not how it is now. */
+    @Test
+    void aPassThatComesTooLateKeepsNoDoubtAway() throws Exception {
+        for (int birth = 1; birth <= 4; birth++) {
+            // The birth comes: after the late answer; before it; before the second look is late; the same, with the
+            // refusal before that look.
+            CountDownLatch first = new CountDownLatch(1);
+            CountDownLatch never = new CountDownLatch(1);
+            Asked a = new Asked("a");
+            Asked b = new Asked("a");
+            b.answer = r -> hangs(b.reads.get() == 1 ? first : never, x -> { }).of(r);
+            start(birth(1, a.about("1")), 300, 150, 60_000, 0);
+            now = () -> birth(2, b.about("2"));
+            await("the first look", () -> b.reads.get() == 1);
+            if (birth >= 3) {
+                a.answer = refuses("the key of the first is gone");
+            }
+            if (birth == 4) {
+                watch.connected();
+                await("the refusal", () -> !watch.trusted());
+                assertEquals(1, b.reads.get());
+            }
+            await("the second look", () -> b.reads.get() == 2);
+            if (birth < 3) {
+                Thread.sleep(200);
+                if (birth == 1) {
+                    first.countDown();
+                    Thread.sleep(20);
+                }
+                a.answer = refuses("the key of the first is gone");
+            }
+            await("the refusal", () -> !watch.trusted());
+            watch.useLatest();
+            if (birth >= 3) {
+                Thread.sleep(200);
+            }
+            first.countDown();
+            Thread.sleep(50);
+            assertFalse(watch.trusted(), "case " + birth);
+            watch.close();
+        }
+    }
+
+    /** Every read takes longer than the time to the next one, so the last one never has an answer. */
+    @Test
+    void aDoubtEndsAlsoWhenEveryReadIsSlow() throws Exception {
+        for (boolean inherited : new boolean[] {false, true}) {
+            EdgeSession.Ask slow = r -> {
+                try {
+                    Thread.sleep(150);
+                } catch (InterruptedException e) {
+                    throw new RegistryUnreadableException("closed");
+                }
+            };
+            Asked a = new Asked("a");
+            Asked b = new Asked("a");
+            b.answer = slow;
+            start(birth(1, a.about("1")), 100, 20, 30, 0);
+            if (inherited) {
+                now = () -> birth(2, b.about("2"));
+                await("slow looks", () -> b.reads.get() > 2);
+            }
+            a.answer = r -> {
+                a.answer = slow;
+                throw new ProvenanceException("the key is gone for a moment");
+            };
+            await("the refusal", () -> !watch.trusted());
+            if (inherited) {
+                watch.useLatest();
+                assertFalse(watch.trusted());
+            }
+            await("a pass", () -> watch.trusted());
+            watch.close();
+        }
+    }
+
+    /** One that passed already has nothing to do with the doubt about the one before it. */
+    @Test
+    void theDoubtDoesNotPassOnToWhatPassed() throws Exception {
+        Asked a = new Asked("a");
+        Asked b = new Asked("a");
+        start(birth(1, a.about("1")), 30, 5_000, 60_000, 0);
+        now = () -> birth(2, b.about("2"));
+        await("a pass", () -> b.reads.get() > 2);
+        a.answer = refuses("the key of the first is gone");
+        await("the refusal", () -> !watch.trusted());
+        watch.useLatest();
+        assertTrue(watch.trusted());
     }
 
     /** One read never returns, others would: the grant is looked at again, but not by ever more reads. */
