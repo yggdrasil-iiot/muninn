@@ -2,7 +2,7 @@
 
 ## Status
 
-This file is version 1 of the wire contract between Muninn, an MQTT Sparkplug B 3.0 edge node that reads OPC UA, and its consumers. The owner approved this draft on 2026-12-31 as the basis for implementation. It is not implemented. It counts as accepted when the open items at the end of this file are closed.
+This file is version 1 of the wire contract between Muninn, an MQTT Sparkplug B 3.0 edge node that reads OPC UA, and its consumers. The owner approved this draft on 2026-12-31 as the basis for implementation. Rollout step 1 is implemented: a session sends the birth number by default since 2027-01-01, and `--no-birth-number` turns it off. `DDEATH`, the birth after the device returns (SB12), births on Muninn's own (SB8), and the number in a single run are not implemented. It counts as accepted when the open items at the end of this file are closed.
 
 The owner is `muninn`. The consumers are the `sparkplug-governance-lab` JSON bridge, `vor`, and the `forseti` bridge.
 
@@ -89,9 +89,9 @@ Sparkplug gives `seq` and `bdSeq`. `seq` runs from 0 to 255 and wraps. `bdSeq` r
 | --- | --- | --- | --- |
 | JSON bridge | require the number per edge (SB13 to SB17), SB19 | nothing; today it ignores the two properties | SB19 |
 | `vor` | SB18, SB19, SB24 (implemented in vor#34) | nothing; without that change it ignores the two properties | SB19 |
-| `forseti` bridge | SB18, SB19, SB20, SB24; today it refuses a `DDEATH` and ends the session as `session-ambiguous` when an `NBIRTH` repeats the `bdSeq` without an `NCMD` | nothing; today it ignores the two properties | SB19 and SB20 |
+| `forseti` bridge | SB18, SB19, SB20, SB24 (implemented in forseti#90); without that change it refuses a `DDEATH` and ends the session as `session-ambiguous` when an `NBIRTH` repeats the `bdSeq` without an `NCMD` | nothing; without that change it ignores the two properties | SB19 and SB20 |
 
-On 2026-12-31, a comparison of the same input with and without the two properties showed that the birth number alone changed no output of the JSON bridge or the `forseti` bridge: 301,864 messages for the JSON bridge and 234,438 frames for the `forseti` bridge, with 0 differences. The comparison did not cover a `DDEATH`, a JSON bridge input that carries the Q-wire v2 properties at the same time, or a real broker.
+On 2026-12-31, a comparison of the same input with and without the two properties showed that the birth number alone changed no output of the JSON bridge or the `forseti` bridge: 301,864 messages for the JSON bridge and 234,438 frames for the `forseti` bridge, with 0 differences. The comparison did not cover a `DDEATH`, a JSON bridge input that carries the Q-wire v2 properties at the same time, or a real broker. On 2027-01-01, a second comparison used 7,000 messages that Muninn sent through HiveMQ CE with the Sparkplug Aware extension 4.33.16 and 82 birth certificates that the extension published, with the Q-wire v2 properties present. The JSON bridge, the `forseti` bridge, and `vor` gave 0 differences, even when 2% of the `DDATA` was left out and 2% changed places. This comparison did not cover lost births or deaths, or a message that arrives after a later birth, where the number is meant to change the result.
 
 ## Rollout order
 

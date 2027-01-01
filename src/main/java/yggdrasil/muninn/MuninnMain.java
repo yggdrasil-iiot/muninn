@@ -28,7 +28,7 @@ import org.eclipse.tahu.message.model.MetricDataType;
  *           &lt;mqttUrl&gt; &lt;group&gt; &lt;edge&gt; [--inject-bogus &lt;member&gt;]
  *           [--hierarchy &lt;mappingsDir&gt; &lt;stream&gt; &lt;equipmentInstanceId&gt;]
  *           [--session &lt;periodMs&gt; [--max-cycles N] [--primary-host &lt;hostId&gt;]
- *            [--session-store &lt;dir&gt;] [--birth-number]
+ *            [--session-store &lt;dir&gt;] [--no-birth-number]
  *            [--reconnect [--keepalive &lt;s&gt;] [--detect-margin &lt;duration&gt;]
  *             [--store &lt;dir&gt; --store-max-bytes N --store-max-age &lt;duration&gt; [--replay-batch N]
  *              [--confirm [--confirm-retry &lt;duration&gt;]]]]]
@@ -117,7 +117,8 @@ public final class MuninnMain {
         long unreadableMs = 0;
         Path joining = null;
         Path sessionStore = null;
-        boolean birthNumber = false;
+        boolean numberOn = false;
+        boolean numberOff = false;
         boolean requireAll = false;
         boolean allowUnsignedRecipe = false;
         boolean allowUnsignedHierarchy = false;
@@ -140,7 +141,9 @@ public final class MuninnMain {
             } else if ("--registry-outage-limit".equals(args[i]) && i + 1 < args.length) {
                 unreadableMs = ReconnectFlags.duration(args[i], args[++i]);
             } else if ("--birth-number".equals(args[i])) {
-                birthNumber = true;
+                numberOn = true;   // the default of a session; still taken, so existing callers run
+            } else if ("--no-birth-number".equals(args[i])) {
+                numberOff = true;
             } else if ("--joining-results".equals(args[i]) && i + 1 < args.length) {
                 joining = Path.of(args[++i]);
             } else if (ReconnectFlags.takes(args[i])) {
@@ -169,6 +172,9 @@ public final class MuninnMain {
                                             + "from the intake configuration"
                                     : null;
         }
+        if (refused == null && numberOn && numberOff) {
+            refused = "--birth-number and --no-birth-number do not go together";
+        }
         if (refused != null) {
             System.err.println(refused);
             usage();
@@ -184,6 +190,14 @@ public final class MuninnMain {
         // 1. Provenance gate — refuse BEFORE any MQTT/OPC connect (CF-P2). A verified document that is not a
         //    UDT definition is refused here too.
         //    One verifier for the whole process: what it saw here counts for every later verification (SB8).
+        //    Usage errors come first: a verification may already raise the head floor.
+        if (sessionPeriod <= 0 && (maxCycles != 0 || primaryHost != null || sessionStore != null || numberOn || numberOff
+                || unreadableMs != 0)) {
+            System.err.println("--max-cycles, --primary-host, --session-store, --birth-number, --no-birth-number "
+                    + "and --registry-outage-limit need --session");
+            usage();
+            System.exit(2);
+        }
         if (floor != null && hierarchy == null) {
             System.err.println("--hierarchy-floor needs --hierarchy");
             usage();
@@ -191,6 +205,7 @@ public final class MuninnMain {
         }
         RegistryVerifier verifier = new RegistryVerifier(Path.of(registryDir), ref, version, hierarchy, floor,
                 requireRecipe, requireHierarchy);
+        boolean birthNumber = sendsBirthNumber(sessionPeriod, numberOff);
         if (birthNumber) {
             verifier.unusable = d -> d.members().isEmpty()
                     ? "the definition has no members, so no data could carry a birth number" : null;
@@ -219,13 +234,6 @@ public final class MuninnMain {
             System.out.println(describe(hierarchy[1], verifier.location()));
         }
 
-        if (sessionPeriod <= 0 && (maxCycles != 0 || primaryHost != null || sessionStore != null || birthNumber
-                || unreadableMs != 0)) {
-            System.err.println("--max-cycles, --primary-host, --session-store, --birth-number and "
-                    + "--registry-outage-limit need --session");
-            usage();
-            System.exit(2);
-        }
         if (sessionPeriod > 0) {
             System.exit(session(verifier, first, opcEndpoint, nsUri, instanceNodeIdent, mqttUrl, group, edge,
                     injectBogus, sessionPeriod, maxCycles, primaryHost, reconnect, joining,
@@ -291,7 +299,15 @@ public final class MuninnMain {
         System.exit(0);
     }
 
-    /** {@code --session-store} (null: the default directory) and {@code --birth-number}. */
+    /**
+     * Whether messages carry a birth number (docs/contracts/q-wire-session.md, rollout step 1): every session does unless
+     * {@code --no-birth-number} takes it back. A single run does not: it keeps no numbers.
+     */
+    static boolean sendsBirthNumber(long sessionPeriod, boolean off) {
+        return sessionPeriod > 0 && !off;
+    }
+
+    /** {@code --session-store} (null: the default directory) and whether messages carry a birth number. */
     record Numbers(Path dir, boolean births) {
 
         /** @param samples the store of the samples, whose directory is then the default, or null */
@@ -310,6 +326,9 @@ public final class MuninnMain {
             String instanceNodeIdent, String mqttUrl, String group, String edge, String injectBogus, long periodMs,
             int maxCycles, String primaryHost, ReconnectFlags reconnect, Path joining, Numbers stored,
             RegistryWatch.Options watch) throws Exception {
+        if (!stored.births()) {
+            System.out.println("[MUNINN] birth number off (--no-birth-number)");
+        }
         if (joining != null) {
             return joining(verifier, first, opcEndpoint, mqttUrl, group, edge, periodMs, primaryHost, reconnect, joining,
                     stored, watch);
@@ -560,7 +579,7 @@ public final class MuninnMain {
                 + "[--hierarchy <mappingsDir> <stream> <equipmentInstanceId>] "
                 + "[--hierarchy-floor <file>] "
                 + "[--session <periodMs> [--max-cycles N] [--primary-host <hostId>] "
-                + "[--session-store <dir>] [--birth-number] [--registry-outage-limit <duration>] " + ReconnectFlags.USAGE + " [--joining-results <intakeConfig>]] [--require-attestation] "
+                + "[--session-store <dir>] [--no-birth-number] [--registry-outage-limit <duration>] " + ReconnectFlags.USAGE + " [--joining-results <intakeConfig>]] [--require-attestation] "
                 + "[--allow-unsigned-recipe] [--allow-unsigned-hierarchy]");
         System.err.println("  observe <mqttUrl> <group> <birthOutFile> <ndataOutFile> "
                 + "[--expect-ndata N] [--timeout-ms M] [--ndata-values <file>]");

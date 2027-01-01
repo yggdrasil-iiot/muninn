@@ -15,6 +15,7 @@ import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence;
 import org.eclipse.tahu.message.SparkplugBPayloadDecoder;
 import org.eclipse.tahu.message.model.Metric;
 import org.eclipse.tahu.message.model.PropertySet;
+import org.eclipse.tahu.message.model.PropertyValue;
 import org.eclipse.tahu.message.model.SparkplugBPayload;
 
 /**
@@ -88,15 +89,26 @@ public final class MuninnConsumer implements MqttCallback {
         return b.toString();
     }
 
-    /** {@code [OBSERVE] birth <type> <stream>/<seq>} when the first metric carries a birth number, else null. */
+    /**
+     * {@code [OBSERVE] birth <type> <stream>/<seq>} when the first metric carries a birth number,
+     * {@code [OBSERVE] birth <type> misplaced} when one of its two properties is missing or on another metric, and null
+     * when no metric carries either.
+     */
     static String birthNumberLine(String type, SparkplugBPayload payload) {
-        PropertySet p = payload.getMetrics().isEmpty() ? null : payload.getMetrics().get(0).getProperties();
-        if (p == null || p.getPropertyValue(SparkplugCodec.BIRTH_SEQ) == null
-                || p.getPropertyValue(SparkplugCodec.BIRTH_STREAM) == null) {
-            return null;
+        String number = null;
+        boolean misplaced = false;
+        for (int i = 0; i < payload.getMetrics().size(); i++) {
+            PropertySet p = payload.getMetrics().get(i).getProperties();
+            PropertyValue<?> stream = p == null ? null : p.getPropertyValue(SparkplugCodec.BIRTH_STREAM);
+            PropertyValue<?> seq = p == null ? null : p.getPropertyValue(SparkplugCodec.BIRTH_SEQ);
+            if (i == 0 && stream != null && seq != null) {
+                number = stream.getValue() + "/" + seq.getValue();
+            } else if (stream != null || seq != null) {
+                misplaced = true;
+            }
         }
-        return "[OBSERVE] birth " + type + " " + p.getPropertyValue(SparkplugCodec.BIRTH_STREAM).getValue() + "/"
-                + p.getPropertyValue(SparkplugCodec.BIRTH_SEQ).getValue();
+        return misplaced ? "[OBSERVE] birth " + type + " misplaced" : number == null ? null
+                : "[OBSERVE] birth " + type + " " + number;
     }
 
     /** Renders an NDATA metric as {@code name=value} for the gate's value assertion. */
@@ -148,11 +160,11 @@ public final class MuninnConsumer implements MqttCallback {
             return;
         }
 
-        System.out.println(sessionLine(type, payload));
         String number = birthNumberLine(type, payload);
         if (number != null) {
             System.out.println(number);
         }
+        System.out.println(sessionLine(type, payload));   // last: whoever waits for it has the number line too
         System.out.flush();
 
         if (type.equals("NBIRTH")) {
