@@ -331,6 +331,58 @@ class EdgeSessionTest {
         assertTrue(t.published("NDEATH").isEmpty());
     }
 
+    /** SB8: the approval that counts is that of the last birth, also while another one is verified already. */
+    @Test
+    void theApprovalOfTheLastBirthCounts() throws Exception {
+        for (boolean reborn : new boolean[] {false, true}) {
+            java.util.concurrent.atomic.AtomicBoolean gone = new java.util.concurrent.atomic.AtomicBoolean();
+            EdgeSession.Birth b = verifier(null).verify();
+            EdgeSession.Birth first = new EdgeSession.Birth(b.definitionBytes(), b.definition(), null, null,
+                    List.of(new EdgeSession.Question("approval", "1", reads -> {
+                        if (gone.get()) {
+                            throw new ProvenanceException("approval revoked");
+                        }
+                    })));
+            java.util.concurrent.atomic.AtomicInteger looks = new java.util.concurrent.atomic.AtomicInteger();
+            EdgeSession.Birth second = new EdgeSession.Birth(b.definitionBytes(), b.definition(), null, null,
+                    List.of(new EdgeSession.Question("approval", "2", reads -> looks.incrementAndGet())));
+            java.util.concurrent.atomic.AtomicReference<EdgeSession.Birth> offered =
+                    new java.util.concurrent.atomic.AtomicReference<>(first);
+            try (RegistryWatch w = new RegistryWatch(offered::get, first, new RegistryWatch.Options(20, 5_000, 20, 3, 0))) {
+                Recording t = new Recording();
+                EdgeSession s = new EdgeSession(t, w, () -> SAMPLE, "g", "e", null, SessionNumbers.inMemory(false));
+                w.start(() -> { });
+                s.connect();
+                awaitBirth(s);
+                offered.set(second);
+                RegistryWatchTest.await("the second", () -> w.latest() == second);
+                if (reborn) {
+                    assertTrue(s.handle(new EdgeSession.Rebirth()));
+                }
+                gone.set(true);
+                int from = looks.get();
+                RegistryWatchTest.await("more looks", () -> looks.get() > from + 10 || w.ended() != null);
+                assertEquals(reborn ? null : "approval revoked", w.ended());
+            }
+        }
+    }
+
+    /** Nothing was born yet: what the process started with counts as in use. */
+    @Test
+    void aRevocationWhileItWaitsForTheHostEndsIt() throws Exception {
+        EdgeSession.Birth b = verifier(null).verify();
+        EdgeSession.Birth first = new EdgeSession.Birth(b.definitionBytes(), b.definition(), null, null,
+                List.of(new EdgeSession.Question("approval", "1", reads -> {
+                    throw new ProvenanceException("approval revoked");
+                })));
+        Recording t = new Recording();
+        EdgeSession s = new EdgeSession(t, new RegistryWatch(() -> b, first, new RegistryWatch.Options(20, 5_000, 20, 3, 0)),
+                () -> SAMPLE, "g", "e", "host", SessionNumbers.inMemory(false));
+        assertEquals(1, s.run(new LinkedBlockingQueue<>(), 60_000, 0));
+        assertTrue(t.published("NBIRTH").isEmpty());
+        assertEquals(1, t.published("NDEATH").size());
+    }
+
     /** SB7: requested during a read, that read is not sent; two requests get one birth. */
     @Test
     void noDataLeavesBetweenARebirthRequestAndItsBirth() throws Exception {

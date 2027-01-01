@@ -243,7 +243,7 @@ public final class EdgeSession {
     }
 
     private void birthIfReady() throws Exception {
-        Birth inputs = birthDue ? registry.ready() : null;
+        Birth inputs = birthDue ? registry.useReady() : null;
         if (inputs != null) {
             birth(inputs);
         }
@@ -274,7 +274,7 @@ public final class EdgeSession {
 
     /** Complete birth sequence from the inputs verified last. */
     void birth() throws Exception {
-        birth(registry.latest());
+        birth(registry.useLatest());
     }
 
     private void birth(Birth inputs) throws Exception {

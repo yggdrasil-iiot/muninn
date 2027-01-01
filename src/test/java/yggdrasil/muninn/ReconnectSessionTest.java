@@ -226,6 +226,9 @@ class ReconnectSessionTest {
     private volatile java.util.concurrent.CountDownLatch readGate;
     private volatile boolean readHeld;
     private volatile int verified;
+    private volatile String approval = "1";
+    /** The approval that is gone. */
+    private volatile String revoked;
     private volatile boolean emptyRead;
     /** Whether the sessions number their births. */
     private boolean births = true;
@@ -241,8 +244,14 @@ class ReconnectSessionTest {
         }
         try {
             byte[] d = definition;
+            String by = approval;
             verified++;
-            return new EdgeSession.Birth(d, DefinitionJson.fromBytes(d), verifiedDevice);
+            return new EdgeSession.Birth(d, DefinitionJson.fromBytes(d), verifiedDevice, null,
+                    List.of(new EdgeSession.Question("approval", by, reads -> {
+                        if (by.equals(revoked)) {
+                            throw new ProvenanceException("approval revoked");
+                        }
+                    })));
         } catch (Exception e) {
             throw new ProvenanceException("parse", e);
         }
@@ -716,6 +725,49 @@ class ReconnectSessionTest {
         r.thread.join(5_000);
         assertEquals(1, r.end.get());
         assertEquals("NDEATH", broker.got.get(broker.got.size() - 1).type());
+    }
+
+    /** SB8: the registry offers another definition by then, which passes. */
+    @Test
+    void aRevokedApprovalOfTheCurrentBirthEndsTheSession() throws Exception {
+        verifyEveryMs = 50;
+        Running r = new Running(true, 200, 0, 50);
+        await("live data", () -> broker.max(r.stream()) >= 3);
+        approval = "2";
+        useFromNow(def("2.0.0"));
+        revoked = "1";
+        r.thread.join(5_000);
+        assertEquals(1, r.end.get());
+        assertEquals("NDEATH", broker.got.get(broker.got.size() - 1).type());
+    }
+
+    /** The samples read without a connection are still of the first definition. */
+    @Test
+    void soItDoesWithoutAConnection() throws Exception {
+        verifyEveryMs = 50;
+        Running r = new Running(true, 200, 0, 50);
+        await("live data", () -> broker.max(r.stream()) >= 3);
+        broker.drop();
+        approval = "2";
+        useFromNow(def("2.0.0"));
+        revoked = "1";
+        r.thread.join(5_000);
+        assertEquals(1, r.end.get());
+    }
+
+    @Test
+    void afterARebirthTheApprovalBeforeItDoesNotMatter() throws Exception {
+        verifyEveryMs = 50;
+        Running r = new Running(true, 200, 0, 50);
+        await("live data", () -> broker.max(r.stream()) >= 3);
+        approval = "2";
+        useFromNow(definition);   // the same one, signed anew
+        broker.current.events.accept(new EdgeSession.Rebirth());
+        await("rebirth", () -> broker.of("NBIRTH").size() == 2);
+        revoked = "1";
+        int from = verified;
+        await("more checks", () -> verified > from + 10);
+        assertEquals(null, r.end.get());
     }
 
     @Test

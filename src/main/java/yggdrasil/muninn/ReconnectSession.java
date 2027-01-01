@@ -356,7 +356,7 @@ final class ReconnectSession {
         } else if (s.what() instanceof EdgeSession.ConnectionLost lost) {
             broken("connection lost: " + lost.cause(), s.at());
         } else if (s.what() instanceof EdgeSession.Rebirth) {
-            return state == State.LIVE && asked.get() == generation ? birth(false, registry.latest()) : null;
+            return state == State.LIVE && asked.get() == generation ? birth(false, registry.useLatest()) : null;
         } else if (s.what() instanceof EdgeSession.HostState h && o.primaryHost() != null
                 && host.accept(h)) {
             hostOnline = h.online();
@@ -479,7 +479,7 @@ final class ReconnectSession {
     }
 
     private Integer birthIfReady() throws Exception {
-        EdgeSession.Birth inputs = birthDue && state == State.WAITING_HOST ? registry.ready() : null;
+        EdgeSession.Birth inputs = birthDue && state == State.WAITING_HOST ? registry.useReady() : null;
         return inputs == null ? null : birth(true, inputs);
     }
 
